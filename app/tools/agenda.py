@@ -12,17 +12,38 @@ argumentos e uma LLM e ela pode inventar um valor para completar a chamada
 (CLAUDE.md, secao 5).
 """
 
+import os
 from datetime import date
 from typing import Any, Optional
+from urllib.parse import quote
 
 from langchain_core.tools import tool
 
+from app import tokens
 from app.compromisso import FORMATO_DATA, FORMATO_HORARIO, hoje
+from app.tools import calendario
 from app.tools.banco import ajustar, conectar
+
+
+def _url_autorizar(responsavel: str) -> str:
+    """Monta a URL que o responsavel abre no celular para conectar a agenda.
+
+    Deriva da `OAUTH_REDIRECT_URI` trocando o callback pelo endpoint
+    `/autorizar`. Em dev com ngrok isso ja da a URL HTTPS publica.
+    """
+    base = (os.environ.get("OAUTH_REDIRECT_URI") or "").strip()
+    base = base.replace("/oauth2callback", "").rstrip("/")
+
+    if not base:
+        return "(configure OAUTH_REDIRECT_URI no .env)"
+
+    # quote: espaco vira %20, acento tambem. Sem isso, links com nome
+    # composto ficam quebrados em clientes que nao corrigem sozinhos.
+    return f"{base}/autorizar?user={quote(responsavel)}"
 
 CAMPOS = (
     "id", "tipo", "pessoa_idosa", "especialidade", "data",
-    "horario", "local", "responsavel", "status",
+    "horario", "local", "responsavel", "status", "evento_calendar",
 )
 
 OBRIGATORIOS_AGENDA = ("tipo", "pessoa_idosa", "data", "horario")
@@ -122,6 +143,8 @@ def agenda(
         return f"Falha na operacao da agenda: {erro}"
     except Exception as erro:
         # Nao vaza a mensagem do banco: pode trazer o conteudo da linha.
+        # DEBUG temporario: imprime o erro completo so no terminal.
+        print(f"[agenda] erro real: {type(erro).__name__}: {erro}", flush=True)
         return f"Falha na operacao da agenda: {type(erro).__name__}"
 
     return "Acao invalida. Use criar, consultar, alterar ou deletar."
@@ -138,32 +161,136 @@ def _criar(tipo, pessoa_idosa, especialidade, data, horario, local, responsavel)
     if not responsavel:
         raise ValueError(SEM_RESPONSAVEL)
 
+    # Se ja existe token para essa pessoa, usa o nome canonico salvo nele.
+    # Padroniza o compromisso com o mesmo nome que veio na OAuth, evitando
+    # ter "Jose" no banco e "Jose Felipe" no token para a mesma pessoa.
+    responsavel = tokens.canonicalizar(responsavel)
+
     _validar(data, horario)
+
+    # Antes de gravar: ha evento ja marcado nesse horario na agenda dele?
+    # Se sim, nada e criado - nem no banco, nem no Calendar.
+    # Sem token nao da para verificar: segue e a checagem roda depois no
+    # sincronizar_pendentes, quando ele autorizar.
+    try:
+        if calendario.conflita(responsavel, data, horario):
+            return (
+                f"Nao foi criado: {responsavel} ja tem outro compromisso "
+                f"no Google Calendar em {data} as {horario}. Sugira outro "
+                f"horario ao grupo."
+            )
+    except calendario.TokenAusente:
+        pass
+    except Exception as erro:
+        # Falha de rede ao consultar nao deve impedir gravacao no banco.
+        print(
+            "falha ao checar conflito no Calendar:",
+            type(erro).__name__,
+            flush=True,
+        )
 
     with conectar() as conexao:
         existente = conexao.execute(
             ajustar(
-                "SELECT id FROM compromissos WHERE status = 'ativo' "
-                "AND tipo = ? AND pessoa_idosa = ? AND data = ? AND horario = ? "
-                "LIMIT 1"
+                "SELECT id, evento_calendar FROM compromissos "
+                "WHERE status = 'ativo' AND tipo = ? AND pessoa_idosa = ? "
+                "AND data = ? AND horario = ? LIMIT 1"
             ),
             (tipo, pessoa_idosa, data, horario),
         ).fetchone()
 
         if existente:
-            return f"Compromisso ativo ja existe com id {existente[0]}."
+            # Ja existe no banco. Se tambem ja esta no Calendar, nada a
+            # fazer. Se nao esta, uma tentativa anterior falhou - segue
+            # para criar o evento e preencher o id.
+            if existente[1]:
+                return f"Compromisso ativo ja existe com id {existente[0]}."
+            compromisso_id = existente[0]
+            criado = None
+        else:
+            criado = conexao.execute(
+                ajustar(
+                    "INSERT INTO compromissos "
+                    "(tipo, pessoa_idosa, especialidade, data, horario, local, responsavel) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "RETURNING id, tipo, pessoa_idosa, data, horario, status"
+                ),
+                (tipo, pessoa_idosa, especialidade, data, horario, local, responsavel),
+            ).fetchone()
+            compromisso_id = criado[0]
 
-        criado = conexao.execute(
-            ajustar(
-                "INSERT INTO compromissos "
-                "(tipo, pessoa_idosa, especialidade, data, horario, local, responsavel) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                "RETURNING id, tipo, pessoa_idosa, data, horario, status"
-            ),
-            (tipo, pessoa_idosa, especialidade, data, horario, local, responsavel),
-        ).fetchone()
+    # O banco ja commitou. Falha no Calendar nao desfaz o registro.
+    extra = _agendar_calendar(
+        compromisso_id, tipo, pessoa_idosa, especialidade, data, horario,
+        local, responsavel,
+    )
 
-    return f"Compromisso criado: {_linha(criado)}"
+    if criado is None:
+        base = f"Compromisso ja gravado reagendado no Calendar: id {compromisso_id}."
+    else:
+        base = f"Compromisso criado: {_linha(criado)}"
+
+    return f"{base} {extra}".strip() if extra else base
+
+
+def _agendar_calendar(
+    compromisso_id, tipo, pessoa_idosa, especialidade, data, horario,
+    local, responsavel,
+) -> str:
+    """Cria o evento no Google Calendar e grava o id no banco.
+
+    Devolve texto extra para anexar na resposta da tool:
+
+    - "": tudo certo, nada extra a dizer.
+    - "Para a agenda do Google, X precisa abrir: <url>": responsavel
+      ainda nao conectou a propria agenda.
+
+    Isolado do insert: uma falha de rede aqui nao pode desfazer o
+    registro ja commitado. Outros erros sao logados pelo tipo e
+    engolidos; o campo `evento_calendar` fica nulo e uma proxima chamada
+    de `criar` com os mesmos dados tentara de novo.
+    """
+    try:
+        evento_id = calendario.criar_evento(
+            responsavel=responsavel,
+            tipo=tipo,
+            pessoa_idosa=pessoa_idosa,
+            data=data,
+            horario=horario,
+            especialidade=especialidade,
+            local=local,
+        )
+    except calendario.TokenAusente:
+        # Nao e falha: o responsavel so ainda nao autorizou o Google.
+        # Prefixo claro para a LLM nao afirmar que gravou no Google.
+        return (
+            f"AVISO: Google Calendar NAO foi atualizado. {responsavel} "
+            f"ainda nao autorizou. Peca que ela abra este link para "
+            f"conectar a agenda: {_url_autorizar(responsavel)}"
+        )
+    except Exception as erro:
+        print(
+            "falha ao criar evento no Calendar:", type(erro).__name__,
+            flush=True,
+        )
+        return ""
+
+    try:
+        with conectar() as conexao:
+            conexao.execute(
+                ajustar(
+                    "UPDATE compromissos SET evento_calendar = ?, "
+                    "atualizado_em = CURRENT_TIMESTAMP WHERE id = ?"
+                ),
+                (evento_id, compromisso_id),
+            )
+    except Exception as erro:
+        print(
+            "falha ao gravar evento_calendar:", type(erro).__name__,
+            flush=True,
+        )
+
+    return ""
 
 
 def _consultar(compromisso_id, data, pessoa_idosa) -> str:
@@ -207,6 +334,9 @@ def _alterar(compromisso_id, tipo, pessoa_idosa, especialidade, data, horario, l
 
     if not responsavel:
         raise ValueError(SEM_RESPONSAVEL)
+
+    # Padroniza para o nome canonico se ja houver token dessa pessoa.
+    responsavel = tokens.canonicalizar(responsavel)
 
     _validar(data, horario)
 

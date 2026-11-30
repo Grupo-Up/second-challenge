@@ -29,6 +29,18 @@ CREATE TABLE IF NOT EXISTS compromissos (
     responsavel TEXT,
     status TEXT NOT NULL DEFAULT 'ativo'
         CHECK (status IN ('ativo', 'cancelado')),
+    evento_calendar TEXT,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    atualizado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Um token do Google Calendar por responsavel. A chave e o slug do nome.
+-- `nome_canonico` guarda a forma "oficial" do nome (como veio na OAuth)
+-- para padronizar todos os compromissos dessa pessoa.
+CREATE TABLE IF NOT EXISTS tokens_calendar (
+    responsavel TEXT PRIMARY KEY,
+    token TEXT NOT NULL,
+    nome_canonico TEXT,
     criado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     atualizado_em TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -48,6 +60,18 @@ CREATE TABLE IF NOT EXISTS compromissos (
     responsavel TEXT,
     status TEXT NOT NULL DEFAULT 'ativo'
         CHECK (status IN ('ativo', 'cancelado')),
+    evento_calendar TEXT,
+    criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    atualizado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Um token do Google Calendar por responsavel. A chave e o slug do nome.
+-- `nome_canonico` guarda a forma "oficial" do nome (como veio na OAuth)
+-- para padronizar todos os compromissos dessa pessoa.
+CREATE TABLE IF NOT EXISTS tokens_calendar (
+    responsavel TEXT PRIMARY KEY,
+    token TEXT NOT NULL,
+    nome_canonico TEXT,
     criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     atualizado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -78,11 +102,34 @@ def conectar():
         esquema = SCHEMA_POSTGRES
     else:
         ARQUIVO.parent.mkdir(parents=True, exist_ok=True)
-        conexao = sqlite3.connect(str(ARQUIVO))
+        # timeout=30: se outro writer estiver com o lock (outra request,
+        # DB Browser), espera ate 30s em vez de falhar apos os 5s default.
+        conexao = sqlite3.connect(str(ARQUIVO), timeout=30)
+        # WAL: leituras e escritas rodam concorrentes (um writer por vez,
+        # leitores nunca bloqueiam). Persiste no arquivo; precisa rodar
+        # so uma vez por banco, mas repetir e barato.
+        conexao.execute("PRAGMA journal_mode=WAL")
+        # Redundante com o timeout acima, mas explicito.
+        conexao.execute("PRAGMA busy_timeout = 30000")
         esquema = SCHEMA_SQLITE
 
     try:
-        conexao.execute(esquema)
+        # Cada CREATE TABLE do schema roda em uma chamada separada: tanto o
+        # SQLite quanto o psycopg aceitam so uma statement por execute().
+        for comando in filter(None, (c.strip() for c in esquema.split(";"))):
+            conexao.execute(comando)
+
+        # Migracoes idempotentes: adicionam colunas em bancos criados antes
+        # de elas existirem no schema. SQLite e Postgres levantam erro se
+        # ja existem; nesse caso a tentativa e ignorada.
+        for ddl in (
+            "ALTER TABLE compromissos ADD COLUMN evento_calendar TEXT",
+            "ALTER TABLE tokens_calendar ADD COLUMN nome_canonico TEXT",
+        ):
+            try:
+                conexao.execute(ddl)
+            except Exception:
+                conexao.rollback()
         yield conexao
         conexao.commit()
     except Exception:

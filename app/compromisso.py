@@ -32,6 +32,13 @@ AFIRMA_AGENDAMENTO = re.compile(
     re.IGNORECASE,
 )
 
+# Padroes que deixam escapar identificador interno do sistema para o
+# grupo. O id do compromisso mora no banco; a familia nao precisa ver.
+EXPOE_ID_INTERNO = re.compile(
+    r"\b(id\s*[:#]?\s*\d+|compromisso\s+\d+|#\d+)\b",
+    re.IGNORECASE,
+)
+
 
 MESES = (
     "janeiro", "fevereiro", "marco", "abril", "maio", "junho",
@@ -336,7 +343,9 @@ def resumir_gravados(linhas):
     saida = ["Ja gravados na agenda:"]
 
     for linha in linhas:
-        partes = [f"#{linha.get('id')}", linha.get("tipo") or "compromisso"]
+        # Sem id, numero ou qualquer identificador interno: o grupo nao
+        # precisa ver essas informacoes de sistema.
+        partes = [linha.get("tipo") or "compromisso"]
 
         if linha.get("especialidade"):
             partes.append(f"({linha['especialidade']})")
@@ -472,5 +481,15 @@ def validar_resposta(saida, gravou=False):
                 "mensagem. Reescreva sem dizer que o compromisso foi "
                 "gravado, e pergunte ao grupo o que ainda falta.",
             )
+
+    # Nao vazar id do compromisso, numero interno, # ou similar para a
+    # familia. A tool devolve esses dados para o sistema, nao para o grupo.
+    if EXPOE_ID_INTERNO.search(texto):
+        return (
+            False,
+            "A resposta expoe um identificador interno do sistema (id ou "
+            "numero do compromisso). Esses dados sao internos: reescreva "
+            "a mensagem sem citar id, numero de compromisso ou #.",
+        )
 
     return (True, texto)

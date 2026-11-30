@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.agents import RAG
-from app.routes import agente
+from app.routes import agente, oauth
 
 # O console do Windows usa cp1252 e quebra nos caracteres tipograficos
 # que a LLM costuma devolver
@@ -43,3 +43,4 @@ app = FastAPI(
 )
 
 app.include_router(agente.router)
+app.include_router(oauth.router)
