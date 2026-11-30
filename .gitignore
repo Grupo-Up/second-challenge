@@ -5,3 +5,8 @@ __pycache__/
 .venv
 /whatsapp-bot/auth
 /whatsapp-bot/node_modules
+# Credenciais do OAuth client Web do Google
+credentials_web.json
+# Credenciais e token do fluxo Desktop antigo (quickstart.py)
+credentials.json
+token.json
