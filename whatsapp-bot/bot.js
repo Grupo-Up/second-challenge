@@ -185,7 +185,7 @@ async function enviarAlertasPendentes() {
             timeZone: 'America/Sao_Paulo',
           });
           const orientacao = await consultarAgente(
-            'O que fazer logo depois que a pessoa idosa cai?',
+            'Quando a pessoa idosa cai, o que o cuidador deve observar e como evitar novas quedas?',
             hoje,
             alerta.grupo,
             null,
