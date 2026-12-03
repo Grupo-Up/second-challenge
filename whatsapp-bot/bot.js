@@ -1,6 +1,7 @@
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState,
+  fetchLatestWaWebVersion,
 } from '@whiskeysockets/baileys';
 
 import qrcode from 'qrcode-terminal';
@@ -214,7 +215,9 @@ async function iniciarBot() {
   const { state, saveCreds } = await useMultiFileAuthState('./auth');
 
   // Cria a conexão com o WhatsApp
+  const { version } = await fetchLatestWaWebVersion();
   const bot = makeWASocket({
+    version,
     auth: state,
   });
   botAtual = bot;
