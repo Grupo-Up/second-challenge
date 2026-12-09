@@ -143,6 +143,15 @@ CONFIRMACAO_PENDENTE = (
     "remarcacao=true."
 )
 
+# A regex ja resolveu a pergunta de remarcacao: a LLM so redige
+RESPOSTA_A_PERGUNTA = (
+    "\n\nATENCAO: esta mensagem so respondeu a pergunta do assistente "
+    "(remarcacao ou compromisso diferente) e o sistema ja aplicou a "
+    "resposta. O compromisso em aberto acima ja esta atualizado. Nao tire "
+    "dados desta mensagem: diga ao grupo como ficou o compromisso e "
+    "pergunte o que ainda falta."
+)
+
 PROMPT_CORRIGIR = (
     "A resposta anterior foi reprovada na validacao automatica.\n"
     "Motivo: {erro}\n\n"
@@ -401,18 +410,34 @@ def secretario(
     situacao["pendente"] = situacao["abertos"][com_pendente]["pendente"] if com_pendente else None
 
     # Resposta a uma pergunta de remarcacao: regex decide, nao a LLM
-    if com_pendente and confirma_remarcacao(mensagem) is not None:
-        vaga = situacao["abertos"][com_pendente]
-        situacao.update(fundir(vaga["compromisso"], {}, vaga["pendente"], mensagem))
-        guardar_vaga(situacao, com_pendente)
+    respondeu_pergunta = False
+    confirmou = confirma_remarcacao(mensagem) if com_pendente else None
 
-    ferramentas = [criar_ferramenta(situacao), criar_consulta(grupo_id)]
+    if confirmou is not None:
+        vaga = situacao["abertos"][com_pendente]
+
+        if confirmou:
+            # "sim, foi remarcado": o novo atualiza o antigo
+            situacao.update(fundir(vaga["compromisso"], {}, vaga["pendente"], mensagem))
+        else:
+            # "nao, e outro": o novo substitui o antigo, que nunca foi gravado
+            situacao.update(fundir(None, vaga["pendente"]))
+
+        guardar_vaga(situacao, com_pendente)
+        respondeu_pergunta = True
+
+    # So respondeu a pergunta: sem a tool de gravar, a LLM nao tira dado da mensagem
+    ferramentas = [criar_consulta(grupo_id)]
+    if not respondeu_pergunta:
+        ferramentas.insert(0, criar_ferramenta(situacao))
+
+    pedido = _montar_pedido(mensagem, autor, data_mensagem, historico, situacao)
+    if respondeu_pergunta:
+        pedido += RESPOSTA_A_PERGUNTA
 
     mensagens = [
         {"role": "system", "content": PERSONA},
-        {"role": "user", "content": _montar_pedido(
-            mensagem, autor, data_mensagem, historico, situacao
-        )},
+        {"role": "user", "content": pedido},
     ]
 
     resposta = None
@@ -463,7 +488,7 @@ def secretario(
         aberto = None if situacao["encerrado"] else situacao["compromisso"]
 
         # Compromisso esperando dado e a tool nem foi chamada: a LLM ignorou o contexto
-        if aberto and situacao["gravacao"] is None and FORA_DO_ESCOPO.search(texto):
+        if aberto and not respondeu_pergunta and situacao["gravacao"] is None and FORA_DO_ESCOPO.search(texto):
             campos = faltantes(aberto) + ([] if aberto.get("responsavel") else ["responsavel"])
             aprovado, saida = (False, IGNOROU_O_ABERTO.format(campos=", ".join(campos) or "confirmacao"))
         else:

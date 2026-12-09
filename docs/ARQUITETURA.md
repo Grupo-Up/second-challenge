@@ -228,7 +228,7 @@ Bot em Node com Baileys. Comando único `!cuidador`. Ao conectar, busca a versã
 
 - **Checkpointer:** `SqliteSaver` em `dados/conversas.sqlite` (`app/memory/conversas.py`), um thread por grupo (`thread_id` = JID).
 - **Histórico:** últimas 12 falas, mensagens e respostas do assistente (`app/memory/historico.py`). É o que permite entender "ela", "essa consulta" e "sim, foi". O Roteador vê só as 4 últimas.
-- **Um compromisso em aberto por cuidador** (`abertos`). O esquecido sai sozinho em `limpar` (`vigentes`): data que já passou ou 7 dias sem mensagem.
+- **Um compromisso em aberto por cuidador** (`abertos`). O esquecido sai sozinho em `limpar` (`vigentes`): data que já passou ou 2 horas sem mensagem. Na pergunta de remarcação, "sim" aplica o dado novo ao compromisso; "não, é outro" troca o compromisso em aberto pelo novo, e nessa rodada a LLM só redige a resposta, sem a tool de gravar.
 - **Gravou e não sobrou nenhum em aberto** → o thread inteiro é apagado: a conversa some, o compromisso fica no banco.
 - **Texto cru não fica salvo:** `limpar` zera a mensagem; rascunhos da LLM nunca entram no estado.
 - **`RETER_HISTORICO=1`** desliga a limpeza para inspecionar o grafo. **Só em desenvolvimento, com dados fictícios.**
@@ -349,8 +349,8 @@ O bot só processa mensagens de **grupo** (`@g.us`) que comecem com `!cuidador`.
 
 ## 11. O que ainda não existe
 
-- **Mais de um compromisso em aberto do mesmo cuidador.** Cada cuidador tem um; se ele anuncia outro antes de gravar o primeiro, "não, é outro exame" mantém o antigo e descarta o novo.
-- **Expurgo do histórico abandonado.** O compromisso esquecido sai de `abertos` em 7 dias, mas o histórico de um grupo que nunca grava fica guardado; o `SqliteSaver` não lista threads por data.
+- **Mais de um compromisso em aberto do mesmo cuidador.** Cada cuidador tem um; se ele anuncia outro antes de gravar o primeiro, "não, é outro exame" fica com o novo e descarta o antigo, que nunca foi gravado.
+- **Expurgo do histórico abandonado.** O compromisso esquecido sai de `abertos` em 2 horas, mas o histórico de um grupo que nunca grava fica guardado; o `SqliteSaver` não lista threads por data.
 - **Apagar os próprios dados pelo grupo.** Hoje só à mão, no banco.
 - **Link de autorização vai no grupo.** O convite é assinado com `OAUTH_SEGREDO` (não dá para trocar o cuidador na URL), mas é enviado no grupo: outro membro que clicar antes autoriza a própria agenda no lugar do cuidador. Enviar no privado resolve.
 - **LID × telefone.** Se o WhatsApp mandar o mesmo participante ora por LID, ora por telefone, ele vira dois cuidadores. O bot prefere sempre o LID.

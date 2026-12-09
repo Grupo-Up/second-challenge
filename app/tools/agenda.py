@@ -11,7 +11,7 @@ inventar um valor para completar a chamada.
 import os
 import re
 import unicodedata
-from datetime import date
+from datetime import date, datetime, timedelta
 from typing import Any, Literal, Optional
 
 from langchain_core.tools import tool
@@ -79,7 +79,7 @@ NEGA_REMARCACAO = re.compile(
 IDENTIFICAM = ("tipo", "especialidade")
 
 # Compromisso em aberto sem mensagem por mais tempo que isso e descartado
-DIAS_ESQUECIDO = 7
+HORAS_ESQUECIDO = 2
 
 # Ignorados ao comparar nomes: "Dona Helena", "vo Helena" e "tia Helena" sao Helena
 TRATAMENTOS = {
@@ -405,7 +405,8 @@ def guardar_vaga(situacao: dict, chave: str) -> None:
     situacao["abertos"][chave] = {
         "compromisso": situacao.get("compromisso"),
         "pendente": situacao.get("pendente"),
-        "atualizado": str(situacao.get("data_mensagem") or hoje()),
+        # Hora do relogio: a data da mensagem nao tem hora
+        "atualizado": datetime.now().isoformat(timespec="minutes"),
         # A agenda do responsavel recusou data e horario: os proximos substituem
         "horario_recusado": bool(situacao.get("horario_recusado")),
     }
@@ -418,18 +419,26 @@ def _como_data(valor) -> Optional[date]:
         return None
 
 
-def vigentes(abertos: dict, data_mensagem=None) -> dict:
-    """Tira os compromissos esquecidos: data que ja passou ou parado ha mais de 7 dias."""
+def _como_momento(valor) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(str(valor))
+    except ValueError:
+        return None
+
+
+def vigentes(abertos: dict, data_mensagem=None, agora=None) -> dict:
+    """Tira os compromissos esquecidos: data que ja passou ou parado ha mais de HORAS_ESQUECIDO."""
     referencia = _como_data(data_mensagem) or hoje()
+    agora = agora or datetime.now()
     mantidos = {}
 
     for chave, vaga in (abertos or {}).items():
         data = _como_data((vaga.get("compromisso") or {}).get("data"))
-        atualizado = _como_data(vaga.get("atualizado"))
+        atualizado = _como_momento(vaga.get("atualizado"))
 
         if data and data < referencia:
             continue
-        if atualizado and (referencia - atualizado).days > DIAS_ESQUECIDO:
+        if atualizado and agora - atualizado > timedelta(hours=HORAS_ESQUECIDO):
             continue
 
         mantidos[chave] = vaga
