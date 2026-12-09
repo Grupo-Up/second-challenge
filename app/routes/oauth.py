@@ -1,18 +1,20 @@
 
-"""Endpoints OAuth: o responsavel conecta a propria agenda do Google.
+"""Endpoints OAuth: o cuidador conecta a propria agenda do Google.
 
 Dois passos:
 
-    GET /autorizar?user=<nome>
-        Devolve o link do Google (para o bot mandar no WhatsApp).
+    GET /autorizar?convite=<convite assinado>
+        Redireciona para o consentimento do Google (o link vai pelo WhatsApp).
 
-    GET /oauth2callback?code=...&state=<nome>
-        O Google redireciona para ca depois que o responsavel autorizou.
+    GET /oauth2callback?code=...&state=<o mesmo convite>
+        O Google redireciona para ca depois que o cuidador autorizou.
         Trocamos o `code` por um token e gravamos em `tokens_calendar`.
 
+O convite carrega o id do cuidador e a validade, assinados com OAUTH_SEGREDO:
+nao da para adivinhar, forjar nem trocar o cuidador.
+
 Usa o OAuth client tipo "Web application" do Google Cloud. O arquivo
-`credentials_web.json` vai na raiz do projeto, ao lado de
-`credentials.json` (que continua existindo para o `quickstart.py`).
+`credentials_web.json` vai na raiz do projeto.
 
 A `OAUTH_REDIRECT_URI` vem do .env (sem default). Em dev com ngrok,
 coloque la a URL HTTPS do tunel + `/oauth2callback` e cadastre-a no
@@ -20,22 +22,16 @@ Google Cloud Console.
 """
 
 import os
-from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
 from google_auth_oauthlib.flow import Flow
 
-from app import tokens
-from app.tools import calendario
+from app.config.configuracoes import CREDENCIAIS_WEB, SCOPES
+from app.database import cuidadores, tokens
+from app.integrations import calendario
 
 router = APIRouter()
-
-RAIZ = Path(__file__).resolve().parents[2]
-CREDENCIAIS_WEB = RAIZ / "credentials_web.json"
-
-# Igual ao scope usado em `tokens.py` e `calendario.py`.
-SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
 
 
 def _redirect_uri() -> str:
@@ -82,52 +78,62 @@ def _novo_fluxo() -> Flow:
     return fluxo
 
 
+LINK_INVALIDO = (
+    "Link invalido ou expirado. Um link novo e enviado ao grupo na proxima "
+    "vez que um compromisso seu for registrado."
+)
+
+
+def _cuidador_do_convite(convite: str) -> int:
+    cuidador_id = calendario.ler_convite(convite)
+
+    if cuidador_id is None or cuidadores.buscar(cuidador_id) is None:
+        raise HTTPException(status_code=400, detail=LINK_INVALIDO)
+
+    return cuidador_id
+
+
 @router.get("/autorizar")
-def autorizar(user: str):
-    """Redireciona o responsavel `user` direto para a tela de consentimento
-    do Google. O bot do WhatsApp pode mandar este link ao grupo: quem
-    clicar ja cai no Google, sem passar por JSON nenhum.
-    """
-    if not user.strip():
-        raise HTTPException(status_code=400, detail="Faltou ?user=<nome>")
+def autorizar(convite: str):
+    """Redireciona o cuidador direto para a tela de consentimento do Google."""
+    _cuidador_do_convite(convite)
 
     fluxo = _novo_fluxo()
 
-    # access_type=offline + prompt=consent: garante que o Google devolva
-    # refresh_token toda vez. Sem ele, o token expira em 1h e o usuario
-    # precisaria autorizar de novo.
+    # offline + consent: o Google devolve refresh_token toda vez; sem ele o
+    # token expira em 1h e a pessoa teria que autorizar de novo.
+    # state = o proprio convite: o retorno tambem e conferido
     url, _ = fluxo.authorization_url(
         access_type="offline",
         prompt="consent",
-        state=user,
+        state=convite,
     )
 
-    # 302 para o Google. Clicar em /autorizar?user=... abre direto a tela
-    # de consentimento, sem mostrar a URL crua.
     return RedirectResponse(url)
 
 
 @router.get("/oauth2callback", response_class=HTMLResponse)
 def oauth2callback(code: str = "", state: str = "", error: str = ""):
-    """Recebe o retorno do Google e grava o token do responsavel."""
+    """Recebe o retorno do Google e grava o token do cuidador."""
     if error:
         return HTMLResponse(
             f"<h3>Autorizacao negada: {error}</h3>", status_code=400
         )
 
-    if not code or not state:
-        raise HTTPException(status_code=400, detail="Faltou code ou state")
+    if not code:
+        raise HTTPException(status_code=400, detail="Faltou o code do Google")
+
+    cuidador_id = _cuidador_do_convite(state)
 
     fluxo = _novo_fluxo()
     fluxo.fetch_token(code=code)
 
-    tokens.salvar(state, fluxo.credentials)
+    tokens.salvar(cuidador_id, fluxo.credentials)
 
-    # Token recem-salvo: cria no Calendar os compromissos que ficaram
-    # pendentes antes da autorizacao. Pendentes com conflito no Calendar
-    # sao cancelados no banco, nao criados.
+    # Cria no Calendar o que ficou pendente antes da autorizacao; com
+    # conflito de horario, cancela no banco em vez de criar
     try:
-        resultado = calendario.sincronizar_pendentes(state)
+        resultado = calendario.sincronizar_pendentes(cuidador_id)
     except Exception as erro:
         print(
             "sincronizar_pendentes falhou:", type(erro).__name__, flush=True

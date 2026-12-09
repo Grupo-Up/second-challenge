@@ -10,3 +10,8 @@ credentials_web.json
 # Credenciais e token do fluxo Desktop antigo (quickstart.py)
 credentials.json
 token.json
+/tests
+/scripts
+pytest.ini
+CONTEXT.md
+PLANO-REFATORACAO.md

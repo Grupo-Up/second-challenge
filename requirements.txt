@@ -20,9 +20,6 @@ langchain>=1.4.9
 langchain-core>=1.7.6
 langchain-groq>=1.1.3
 
-# Tolera JSON malformado da LLM no guardrail do agente 1.
-json-repair>=0.59.0
-
 # --- base de conhecimento do agente 3 ---
 # A langchain-community entra so pelo PyPDFLoader e esta sendo
 # descontinuada: trocar por pypdf direto e divida tecnica em aberto.
@@ -39,7 +36,15 @@ pypdf>=7.1.0
 fonttools>=4.56.0
 
 # --- agenda do agente 2 ---
+# Google Calendar e OAuth (app/tools/calendario.py, app/tokens.py, app/routes/oauth.py).
+google-auth>=2.62.2
+google-auth-oauthlib>=1.5.0
+google-api-python-client>=2.202.0
+
 # Opcional. Sem DATABASE_URL a agenda usa SQLite, que ja vem no Python.
 # Instale so para usar o Postgres do compose.yml:
 #     pip install "psycopg[binary]"
 # psycopg[binary]>=3.2
+
+# --- testes ---
+pytest>=9.2.0

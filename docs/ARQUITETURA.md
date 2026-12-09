@@ -1,664 +1,394 @@
 # Arquitetura dos agentes
 
-Como a mensagem do grupo vira uma resposta, quem faz o quê e o que ainda não existe.
-
-Contexto do produto: [`CLAUDE.md`](../CLAUDE.md). Este documento descreve **o que está implementado hoje**, não a visão completa.
+Como o sistema funciona por dentro. A visão do produto está no [`CLAUDE.md`](../CLAUDE.md); o plano que levou a esta arquitetura, em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md); a integração com o Google, em [`GOOGLE-CALENDAR.md`](GOOGLE-CALENDAR.md).
 
 ---
 
 ## 1. Visão geral
 
-```text
-challenge-2/
-├── app/
-│   ├── main.py              # sobe o FastAPI e inclui o router
-│   ├── compromisso.py       # modelo de dados e guardrails — sem IA
-│   ├── routes/agente.py     # POST /agente e GET /saude
-│   ├── agents/
-│   │   ├── interprete.py    # agente 1 — quem ele é
-│   │   ├── coordenador.py   # agente 2 — quem ele é
-│   │   └── RAG.py           # agente 3 — quem ele é, mais a tool e o índice
-│   ├── tools/
-│   │   ├── agenda.py        # a tool do agente 2 — grava os compromissos
-│   │   └── banco.py         # SQLite ou Postgres, pela DATABASE_URL
-│   └── graph/
-│       ├── estado.py        # o estado que atravessa o grafo
-│       ├── prompts.py       # o que se pede a cada agente
-│       ├── nos.py           # os nós e as arestas condicionais
-│       └── grafo.py         # monta o grafo e expõe processar()
-├── arquivos/                # o PDF do Guia do Cuidador
-├── docs/                    # este arquivo
-├── whatsapp-bot/bot.js      # o bot
-├── CLAUDE.md
-└── README.md
-```
+Uma aplicação Python (FastAPI) com módulos por responsabilidade — um **monólito modular**. Três agentes de IA, orquestrados pelo LangGraph no mesmo processo, colaboram pelo **estado do grafo**: nenhum agente chama outro, e não há API interna entre eles.
 
-| Arquivo                  | Papel                                                               | É um processo?                    |
-| ------------------------ | ------------------------------------------------------------------- | --------------------------------- |
-| `whatsapp-bot/bot.js`    | Escuta o WhatsApp, reconhece o comando, devolve a resposta ao grupo | Sim — `node bot.js`               |
-| `app/main.py`            | Sobe a API e registra as rotas                                      | Sim — `uvicorn app.main:app`      |
-| `app/routes/agente.py`   | Expõe `POST /agente`, faz a ponte entre o bot e os agentes          | Não — módulo                      |
-| `app/graph/grafo.py`     | Monta o grafo e expõe `processar()`                                 | Não — módulo                      |
-| `app/graph/nos.py`       | A LLM, os nós e as funções de roteamento                            | Não — módulo                      |
-| `app/graph/prompts.py`   | O que se pede a cada agente e as respostas fixas                    | Não — módulo                      |
-| `app/graph/estado.py`    | O `EstadoGrupo` e o limite de tentativas                            | Não — módulo                      |
-| `app/agents/*.py`        | Define cada agente: papel, objetivo e história                      | Não — módulos                     |
-| `app/compromisso.py`     | Modelo de dados e guardrails determinísticos                        | Não — módulo                      |
+| Agente | Papel | Tools | Escreve? |
+| --- | --- | --- | --- |
+| **Roteador** | Decide qual agente atende a mensagem | nenhuma | não |
+| **Secretário** | Registra, completa, altera e cancela compromissos | `agenda`, `consultar_agenda` | **sim, o único** |
+| **Especialista** | Responde dúvidas de cuidado (Guia do Cuidador) e perguntas sobre a agenda | `pega_contexto`, `consultar_agenda` | não |
 
-Os agentes ficam separados do que se pede a eles de propósito: **quem é o agente** muda pouco, **o que se pede a ele** muda a cada ajuste de regra. Em arquivos diferentes, mexer numa regra não arrisca o outro. Por isso a persona mora em `app/agents/` e o prompt da tarefa em `app/graph/prompts.py`.
-
-### O caminho de uma mensagem
+Corresponde ao diagrama C4 de componentes (25/11/2026): Bot WhatsApp → Sistema multiagente (Roteador, Secretário, Especialista) → Agenda do Idoso (banco), RAG (Guia) e Sistema de agendamento (Google Calendar).
 
 ```text
-Você digita no grupo:  !agenda a vo Helena tem consulta no cardiologista quinta as 15h
-        │
-        ▼
-bot.js              ← processo Node. Escuta o WhatsApp.
-        │              Corta o "!agenda", pega a data de hoje, manda POST
-        ▼
-routes/agente.py    ← processo uvicorn na porta 8000. POST /agente
-        │              Chama processar(mensagem, data)
-        ▼
-graph/grafo.py      ← invoca o grafo com um estado novo
-        │
-        ▼
+WhatsApp ──► bot.js ──POST /agente──► routes/agente.py ──► graph/grafo.py
+                                                              │
+                                                         [ Roteador ]
+                                       ┌──────────────────────┼──────────────────────┐
+                                       ▼                      ▼                      ▼
+                                 [ Secretário ]        [ Especialista ]         esclarecer
+                                  tool agenda           Guia + agenda           (texto fixo)
+                                       │                      │                      │
+                         gravou novo? ─┤                      │                      │
+                                       ▼                      │                      │
+                                   preparos ──────────────────┤                      │
+                              (Especialista, 1x)              ▼                      ▼
+                                                            limpar ──► resposta ao grupo
 ```
 
-```text
-        __start__
-            │
-            ▼
-      ┌─ interpretar ◄──────────────┐  AGENTE 1 — chama a LLM
-      │     │                       │
-      │     ▼                       │ erro, se ainda há tentativa
-      │  validar_extracao ──────────┘  guardrail — sem LLM
-      │     │
-      │     ├─ 3 tentativas sem JSON válido ─► falha_extracao ─► __end__
-      │     │
-      │     ├─ classificacao ≠ cuidado ──────► resposta_fixa ──► __end__
-      │     │                                  (sem LLM)
-      │     ▼ classificacao = cuidado
-      │  fundir                        junta com o combinado — sem LLM
-      │     │
-      │     ├─ contradiz o combinado ──────► perguntar_conflito ─► __end__
-      │     │                                 (sem LLM)
-      │     ▼
-      │  coordenar ◄──────────────────┐  AGENTE 2 — chama a LLM
-      │     │                         │
-      │     ▼                         │ erro, se ainda há tentativa
-      │  validar_resposta ────────────┘  guardrail — sem LLM
-      │     │
-      │     ├─ 3 tentativas reprovadas ─────► falha_coordenacao ─┐
-      │     │                                                    │
-      └─────▼ encerrar ───────────────────────────────────────►  │
-                                                                 ▼
-                                              todos os caminhos: limpar ─► __end__
-```
-
-Os cinco caminhos terminais passam por `limpar` antes do fim. É ele que tira o texto cru da conversa do estado, antes de o checkpointer gravar.
-
-```text
-routes/agente.py devolve {resposta, compromisso, faltantes}
-        │
-        ▼
-bot.js envia o texto da "resposta" no grupo
-```
-
-### O Roteador: a entrada é o comando
-
-O grafo tem quatro portas de entrada, escolhidas por `rumo_inicial()` (`app/graph/nos.py`) a partir do comando que a pessoa usou no grupo:
-
-| Comando | Entra em | Chama LLM? |
-| --- | --- | --- |
-| `!agenda <texto>` | `interpretar` — agentes 1 e 2 | sim |
-| `!compromisso` | `responder_compromisso` | **não** |
-| `!andamento <pergunta>` | `responder_andamento` | sim, uma vez |
-| `!duvida <pergunta>` | `responder_duvida` — agente 3 | sim, duas ou mais |
-
-Este é o **Roteador** do desenho original no LangGraph Builder, mas determinístico: quem escolhe o comando já declarou a intenção, então não há o que uma LLM precise classificar na entrada. Mais barato e sem chance de errar.
-
-`!ajuda` e `!ping` nem chegam à API — o `bot.js` responde sozinho. A ajuda é justamente o que a pessoa procura quando algo não está funcionando, e não faz sentido depender da API no ar para obtê-la. Qualquer `!` desconhecido também cai na ajuda, em vez de ser ignorado em silêncio.
-
-### `!compromisso` — sem LLM nenhuma
-
-Duas seções, as duas sem token nenhum:
-
-- **o que o grupo está montando** — `resumir()` (`app/compromisso.py`) formata o estado do grafo. Campo vazio vira "ainda nao informado", explicitamente;
-- **o que já foi gravado** — `listar_ativos()` lê a tabela e `resumir_gravados()` formata.
-
-A segunda existe porque o estado do grafo some: quando o compromisso encerra, o thread é apagado (`grafo.py`). O que está no banco fica.
-
-### `!andamento` — pergunta livre, com guardrail próprio
-
-O agente recebe o compromisso acumulado e as últimas falas, e responde só a partir deles. Sem compromisso em aberto, responde um texto fixo sem acionar LLM: não havendo dado, qualquer resposta gerada seria invenção.
-
-O guardrail é o `validar_andamento()` (`app/compromisso.py`), que soma ao `validar_resposta` uma checagem própria da pergunta livre:
-
-| Situação | Resultado |
-| --- | --- |
-| compromisso **sem data** e a resposta cita mês ou dd/mm | reprova, manda dizer que não foi informada |
-| compromisso **sem horário** e a resposta cita `15h` ou `15:00` | reprova, idem |
-
-Sem isso, "quando é a consulta?" com data nula é um convite ao chute — e um evento com data inventada é o não-sucesso explícito do `CLAUDE.md` §7.
-
-### `!duvida` — o Agente 3 e o Guia do Cuidador
-
-`!andamento` pergunta sobre o que o grupo combinou. `!duvida` pergunta sobre cuidado — "como prevenir quedas em casa?" — e quem responde é o Agente 3, a partir do **Guia do Cuidador** (`arquivos/`, 250 páginas). É a base de conhecimento do `CLAUDE.md` §9.
-
-Ele é o único agente com ferramenta. O `RAG.py` divide o PDF em trechos de 1000 caracteres, indexa cada um com o modelo `intfloat/multilingual-e5-base` e expõe a busca como a tool `pega_contexto`. **Quem decide chamar a tool é a LLM**, não o grafo:
-
-```text
-pergunta → LLM decide buscar → tool devolve 4 trechos com [Pagina N]
-         → LLM responde citando a página → guardrail confere
-```
-
-O índice fica em memória e é montado quando a API sobe (`app/main.py`), não na primeira pergunta: o modelo tem ~1 GB e indexar o PDF leva minutos. Falhar aí não derruba a API — só o `!duvida` para.
-
-O compromisso do grupo **não** entra neste prompt. A pergunta é sobre cuidado, não sobre o combinado, e assim nenhum dado de saúde da pessoa idosa vai para esta conversa (`CLAUDE.md` §8).
-
-#### Guardrail `validar_orientacao`
-
-Os outros guardrails pegam dado de compromisso inventado. Este pega saúde inventada:
-
-| Situação | Resultado |
-| --- | --- |
-| resposta vazia ou com menos de 15 caracteres | reprova |
-| cita dose — `500mg`, `2 comprimidos`, `10 gotas` | reprova |
-| manda dar, tomar ou alterar medicamento | reprova |
-| não cita página **e** não diz "não sei" | reprova |
-
-A última linha é a principal. O agente decide se consulta o Guia — isso é julgamento da LLM. A aprovação não é: ou a resposta mostra de onde saiu, ou admite que não sabe. Terceira opção é invenção, e é o `CLAUDE.md` §5 na prática.
-
-`tome banho sentada` — que está no Guia — passa: a regra de prescrição exige objeto de medicamento.
+**Princípio:** a LLM decide e redige; **código decide se pode**. Toda escrita no banco e no Google passa por validação determinística, e nenhuma resposta afirma que gravou algo sem a tool confirmar.
 
 ---
 
-O roteamento de classificação, por sua vez, acontece **depois** da extração, não antes. É o Agente 1 que produz o campo `classificacao`, e sem ele não há como saber se vale chamar o Agente 2. Um roteador antes dos agentes teria que reclassificar a mensagem por conta própria — uma terceira chamada de LLM decidindo o mesmo que o Agente 1 já decide.
+## 2. O caminho de uma mensagem
 
-O grafo compilado (`app/graph/grafo.py:113`) é montado **uma vez só**, na importação, e reaproveitado entre pedidos. Isso é seguro porque ele não guarda estado: o estado mora no checkpointer, separado por `thread_id`. A versão anterior, em CrewAI, precisava remontar a Crew a cada chamada — agentes e tarefas guardavam o resultado da última execução, e reaproveitá-los misturaria o contexto de conversas diferentes.
+1. Alguém escreve no grupo `!cuidador <mensagem>`. Mensagem sem `!cuidador` não chega à API.
+2. O `bot.js` tira o prefixo e envia `{mensagem, data_mensagem, grupo, autor, autor_id}` para `POST /agente` (`autor_id` é o id do participante no WhatsApp, de preferência o LID). `!cuidador` sem texto é respondido pelo próprio bot, com exemplos de uso.
+3. `processar()` (`app/graph/grafo.py`) roda o grafo com `thread_id` = JID do grupo. O checkpointer devolve o estado daquele grupo: compromissos em aberto (um por cuidador) e histórico.
+4. O **Roteador** escolhe a rota. O agente escolhido responde.
+5. Se o Secretário **criou** um compromisso, o grafo passa uma vez pelo **preparos**.
+6. `limpar` guarda a troca no histórico e descarta o texto cru.
+7. Se um compromisso foi gravado e nenhum outro ficou em aberto no grupo, o thread do grupo é apagado (a próxima mensagem começa do zero).
+8. A API devolve `{resposta, compromisso, faltantes, rota}`; o bot publica a resposta no grupo.
+
+O log do terminal mostra só metadados: rota, campos faltantes, se encerrou, se a agenda gravou e se houve preparo. Conteúdo só com `DEBUG_AGENTES=1`.
 
 ---
 
-## 1a. Memória entre mensagens
+## 3. Os agentes
 
-O grupo não combina um compromisso numa mensagem só. Combina em três:
+Cada agente é **uma função** em `app/agents/`, que recebe só os parâmetros de que precisa. O nó do grafo tira esses campos do estado, chama a função e grava o retorno. Dentro da função: chamada à LLM (com tools, se tiver), validação da resposta e nova tentativa, até `MAX_TENTATIVAS = 3`.
+
+### 3.1 Roteador — `app/agents/roteador.py`
+
+`roteador(mensagem, historico, compromisso_em_aberto, pendente) -> {"rota"}`
+
+- Recebe o mínimo: a mensagem, as **últimas 4 falas** e dois sinais (há compromisso em aberto? há pergunta de remarcação esperando resposta?). Não recebe a agenda nem dados do compromisso.
+- Responde uma palavra: `secretario`, `especialista` ou `esclarecer`.
+- **Guardrail `validar_rota`:** a saída precisa citar exatamente uma rota válida (acento e caixa não importam). Fora disso, nova tentativa; esgotadas, `esclarecer`.
+- **Sem LLM (`rota_direta`):** mensagem vazia ou só cumprimento ("oi", "bom dia", "obrigada") vai para `esclarecer`; com pergunta de remarcação pendente, "sim, foi remarcado" ou "não, é outro" vai para o Secretário (a mesma regex que ele usa); com compromisso em aberto, "eu levo ela" ou "pode deixar" também. Mensagem com `?` sempre vai à LLM. Economiza uma chamada nas respostas mais comuns do fluxo.
+- A saída é um enum, não texto livre: uma mensagem do grupo não consegue "mandar" o Roteador fazer outra coisa. E rota errada não gera escrita — só o Secretário escreve, atrás dos guardrails.
+
+Avaliação com mensagens rotuladas: `scripts/avaliar_roteador.py` (§9).
+
+### 3.2 Secretário — `app/agents/secretario.py`
+
+`secretario(mensagem, grupo_id, autor, autor_id, data_mensagem, historico, abertos) -> {resposta, abertos, compromisso, pendente, encerrado, gravacao, recem_gravado}`
+
+Uma chamada de LLM com tools. O modelo lê a mensagem e chama `agenda(acao="registrar", ...)` **só com os dados que esta mensagem traz** — o que ela não informa vai nulo. A tool faz, em código, o resto (§5.1). O modelo redige a resposta a partir do que a tool devolveu.
+
+- **Um compromisso em aberto por cuidador:** `abertos` guarda um por quem anunciou (chave `autor_id`). Em qual deles a mensagem entra é decidido em código (`escolher_vaga`), não pela LLM: o de quem escreveu; sem ele, quem só responde ("eu levo", "às 16h") completa o de outra pessoa. Se a mensagem cabe em mais de um, a resposta é fixa e pergunta qual (`RESPOSTA_QUAL`).
+
+- **Datas relativas:** o prompt leva a data da mensagem com o dia da semana (`2026-11-17, terca-feira`), base para "quinta" e "amanhã". A data por extenso vem pronta da tool: o modelo copia, não calcula.
+- **Quem é "eu":** o nome de quem escreveu vem no prompt. "Eu levo ela" vira `responsavel = autor`; "fulano leva ela" escrito por outra pessoa fica nulo — quem não falou não é comprometido.
+- **Conflito:** se a tool detecta que a mensagem contradiz o combinado, a resposta ao grupo é **fixa** (`RESPOSTA_CONFLITO`), não da LLM.
+- **Horário ocupado:** se a agenda do responsável já tem outro compromisso no horário, a resposta é **fixa** (`RESPOSTA_OCUPADO`): diz que quem está ocupado é o responsável, sem dizer qual é o outro compromisso, e pergunta outro dia, horário ou acompanhante.
+- **Link do Google Calendar:** quando a tool gera o link de autorização, o código o acrescenta à resposta (§6.1). A LLM só avisa que o Google não foi atualizado.
+- **Confirmação de remarcação:** com uma pergunta pendente, "sim, foi remarcado" / "não, é outro" é decidido por regex **antes** da LLM.
+- **Alterar ou cancelar gravado:** usa `consultar_agenda` para achar o id e `agenda(acao="alterar" | "deletar")`.
+- **Fora de escopo** (conversa, compromisso que não é de cuidado): responde sem chamar tool.
+- **Guardrail `validar_resposta`:** reprova resposta vazia, afirmação de gravação (agendei, marcado, registrado...) **sem a tool ter confirmado**, e id interno exposto. O "gravou" vem da tool, não do texto da LLM.
+
+### 3.3 Especialista — `app/agents/especialista.py`
+
+`especialista(mensagem, grupo_id, historico, compromisso, data_mensagem) -> {resposta}`
+
+Responde perguntas — sobre o cuidado da pessoa idosa ou sobre a agenda dela. Só lê. A LLM escolhe a fonte: `pega_contexto` (Guia do Cuidador) ou `consultar_agenda` (compromissos gravados). O prompt leva o compromisso em aberto, a data de hoje com o dia da semana (base para "este mês", "semana que vem") e os nomes das pessoas idosas cadastradas no grupo.
+
+**O guardrail depende da fonte usada**, decidido em código:
+
+| Fonte usada | Guardrail |
+| --- | --- |
+| Guia | `validar_orientacao`: cita a página ou admite "não sei"; sem dose, sem prescrição |
+| Agenda / compromisso em aberto | `validar_andamento`: não inventa data nem horário que o compromisso não tem; só diz "marcada" se `consultar_agenda` achou o registro |
+| Guia e agenda | os dois guardrails acima |
+| Nenhuma, mesmo com compromisso em aberto | reprovado: a resposta veio da memória do modelo |
+| Qualquer | dose e prescrição de medicamento são barradas sempre |
+
+A correção recebe a conversa inteira, com os trechos já buscados: pode reescrever sem buscar de novo, e as fontes usadas valem para todas as tentativas.
+
+### 3.4 Preparos — Secretário → Especialista
+
+Depois que o Secretário **cria** um compromisso (não ao alterar, cancelar ou achar duplicata), o grafo chama `preparos(compromisso)` do Especialista **uma vez**:
+
+- vai para o modelo **só tipo e especialidade** ("exame de cardiologia") — sem nome, data, local ou responsável;
+- o texto só é acrescentado à resposta se usou o Guia, passou no `validar_orientacao` **e** cita a página: `Segundo o Guia do Cuidador: ...`;
+- "não sei", resposta sem Guia ou qualquer erro: a confirmação do Secretário segue intacta;
+- o fluxo é de mão única (`secretario → preparos → limpar`): o Especialista não volta ao Secretário.
+
+Log: `preparos: acrescentado` ou `preparos: nenhum`.
+
+---
+
+## 4. Grafo e estado
+
+### 4.1 Grafo — `app/graph/grafo.py`
+
+| Nó | O que faz |
+| --- | --- |
+| `roteador` | chama o Roteador |
+| `secretario` | chama o Secretário |
+| `preparos` | busca preparo no Guia para o compromisso recém-criado |
+| `especialista` | chama o Especialista |
+| `esclarecer` | texto fixo, sem LLM: o que o assistente faz, com exemplos |
+| `limpar` | guarda a troca no histórico, descarta o texto cru |
+
+Arestas condicionais:
+
+- `rumo_apos_roteador`: `secretario` | `especialista` | `esclarecer` (qualquer outro valor vira `esclarecer`);
+- `rumo_apos_secretario`: `preparos` se há `recem_gravado`, senão `limpar`.
+
+O grafo, o checkpointer e o cliente da LLM são criados na **primeira chamada**, não na importação: importar o projeto não exige `GROQ_API_KEY` nem cria arquivos.
+
+### 4.2 Estado — `app/graph/estado.py`
+
+| Campo | Persiste entre mensagens? | Para quê |
+| --- | --- | --- |
+| `mensagem`, `data_mensagem`, `autor`, `autor_id`, `grupo_id` | não | entrada |
+| `rota` | não | decisão do Roteador |
+| `abertos` | **sim** | compromissos em aberto, um por cuidador: `{compromisso, pendente, atualizado}`. `pendente` são dados que contradisseram o combinado, à espera de confirmação |
+| `compromisso`, `pendente` | não | o compromisso em aberto que esta mensagem tocou |
+| `encerrado` | não | gravou nesta mensagem |
+| `historico` | **sim** | últimas 12 falas do grupo e do assistente |
+| `gravacao` | não | último retorno da tool de agenda, para o log |
+| `recem_gravado` | não | compromisso criado nesta mensagem; dispara os preparos |
+| `resposta` | não | saída |
+
+Campos de trabalho (rascunhos da LLM, erros, tentativas) são variáveis locais das funções dos agentes — não ficam no estado.
+
+---
+
+## 5. Tools
+
+### 5.1 `agenda` — Secretário — `app/tools/agenda.py`
+
+Criada por mensagem com `criar_ferramenta(situacao)`, ligada ao **grupo** e a **quem escreveu** (`grupo_id`, `autor`, `autor_id`). Toda escrita fica no grupo da mensagem. Três ações:
+
+**`registrar`** — os dados que a mensagem traz:
+
+1. **Valida** com o modelo `Compromisso` (Pydantic) e `problemas_de_formato`: data AAAA-MM-DD, não passada, existente; horário HH:MM.
+2. **Responsável só pode ser quem escreveu:** um `responsavel` que não seja o nome do autor é recusado. O cuidador é identificado pelo id do WhatsApp (`autor_id`) e cadastrado na primeira vez.
+3. **Identifica o idoso no grupo:** com um só cadastrado, "a vó" ou mensagem sem nome é ele; o nome é comparado sem acento, caixa ou tratamento ("Dona Helena" = "Helena"). Com dois ou mais e a mensagem ambígua, a pessoa idosa fica em falta.
+4. **Funde** com o compromisso em aberto escolhido por `escolher_vaga` (§3.2) (`fundir`): campo informado entra, campo nulo preserva o anterior. Se a mensagem **contradiz** um campo já preenchido (`tipo`, `pessoa_idosa`, `especialidade`, `data`, `horario`, `local`), não funde: guarda em `pendente` e devolve o conflito. `tipo` e `especialidade` são comparados pela raiz (`equivalentes`): "cardiologia" e "cardiologista" não são conflito. `remarcacao=true` ou a confirmação do grupo aplicam a mudança.
+5. **Faltam obrigatórios** (`tipo`, `pessoa_idosa`, `data`, `horario`)? Devolve o que falta; nada é gravado.
+6. **Sem responsável confirmado?** Nada é gravado: o sistema não escolhe quem acompanha.
+7. **Completo:** grava. Idoso ainda não cadastrado no grupo é criado aqui. Antes, consulta conflito de horário no Google Calendar do responsável; duplicata (mesmo grupo, tipo, idoso, data e horário ativo) não é gravada de novo. Horário ocupado: nada é gravado e o compromisso em aberto fica com `horario_recusado`; a data e o horário que o grupo mandar em seguida substituem os antigos sem virar contradição (os outros campos continuam protegidos).
+
+O retorno traz o compromisso em texto, com a data já por extenso e sem ids internos.
+
+**`alterar`** — compromisso já gravado **do grupo**, pelo id, com todos os campos. O responsável continua o mesmo ou passa a ser quem escreveu; um terceiro é recusado. Horário novo ocupado na agenda do responsável: nada muda. Reflete no Google (§6.1).
+
+**`deletar`** — compromisso **do grupo**: marca `status = 'cancelado'` (a linha não é apagada) e apaga o evento no Google.
+
+### 5.2 `consultar_agenda` — Secretário e Especialista — `app/tools/consultar_agenda.py`
+
+Somente leitura e **só do grupo da mensagem** (`criar_consulta(grupo_id)`): lista compromissos ativos, com filtros opcionais por id, pessoa idosa, `data` (um dia) ou `de`/`ate` (período; os dois juntos com `data` são recusados).
+
+- Sem data, período nem id, lista só de hoje em diante. Data passada é aceita na leitura ("quando foi a última consulta?").
+- O nome da pessoa idosa é casado com o cadastro do grupo sem acento, caixa ou tratamento ("Dona Helena" acha Helena). Nome que não aponta um idoso só devolve os cadastrados, para o agente perguntar.
+
+### 5.3 `pega_contexto` — Especialista — `app/tools/pega_contexto.py`
+
+Busca os 4 trechos mais próximos no Guia do Cuidador e devolve cada um com `[Página N]`.
+
+---
+
+## 6. Integrações
+
+### 6.1 Google Calendar — `app/integrations/calendario.py`
+
+Cada cuidador autoriza a própria agenda (OAuth Web, `routes/oauth.py`, link `/autorizar?convite=<convite assinado>`, válido por 7 dias); o token fica ligado ao `cuidador_id`. Criar, alterar e cancelar compromisso refletem no Google; conflito de horário é checado antes de criar ou mudar horário. Sem token, o banco é atualizado e o retorno da tool traz `AVISO: Google Calendar NAO foi atualizado` com o link de autorização. **O link chega ao grupo por código, não pela LLM:** a tool guarda o link no estado da mensagem (`link_autorizacao`) e o Secretário o acrescenta no fim da resposta (`AVISO_LINK`), sem duplicar se a LLM já o tiver escrito, inclusive na resposta de falha. Detalhes em [`GOOGLE-CALENDAR.md`](GOOGLE-CALENDAR.md).
+
+### 6.2 Banco — `app/database/`
+
+Modelo em [`banco.dbml`](banco.dbml) (abre no dbdiagram.io).
+
+| Tabela | O que guarda |
+| --- | --- |
+| `grupos` | um registro por grupo do WhatsApp (`jid`) |
+| `cuidadores` | quem participa e pode acompanhar, pelo id do WhatsApp (`whatsapp_id`, LID) |
+| `idosos` | as pessoas idosas de cada grupo; cadastradas no primeiro compromisso |
+| `compromissos` | os compromissos, ligados a grupo, idoso e cuidador responsável |
+| `tokens_calendar` | o token do Google de cada cuidador |
+
+| Arquivo | O que tem |
+| --- | --- |
+| `banco.py` | conexão e schema: SQLite em `dados/agenda.sqlite` por padrão; PostgreSQL se `DATABASE_URL` estiver definida. Banco no modelo anterior (nome em texto) tem as tabelas renomeadas para `*_legado`, sem apagar nada. |
+| `grupos.py`, `cuidadores.py`, `idosos.py` | SQL de cada tabela (`obter_ou_criar`, `listar_do_grupo`) |
+| `compromissos.py` | SQL da tabela `compromissos`, sempre filtrado pelo grupo; consultas trazem os nomes por JOIN |
+| `tokens.py` | tokens do Google por `cuidador_id` |
+
+### 6.3 Base de conhecimento — `app/rag/RAG.py`
+
+Guia do Cuidador (PDF, 250 páginas, em `arquivos/`) → trechos de 1000 caracteres → embeddings `intfloat/multilingual-e5-base` **rodando na máquina** → índice em memória, salvo em `dados/indice_guia-<assinatura>.json`. Só a primeira subida monta o índice (alguns minutos na CPU); as seguintes carregam o arquivo. A assinatura vem do PDF e dos parâmetros dos trechos: mudou um deles, o índice é refeito. A API carrega o índice antes de atender: a primeira pergunta não espera.
+
+### 6.4 WhatsApp — `whatsapp-bot/bot.js`
+
+Bot em Node com Baileys. Comando único `!cuidador`. Ao conectar, busca a versão atual do WhatsApp Web (`fetchLatestWaWebVersion`): a versão fixa do Baileys fica velha e o servidor recusa a conexão (405).
+
+---
+
+## 7. Memória
+
+- **Checkpointer:** `SqliteSaver` em `dados/conversas.sqlite` (`app/memory/conversas.py`), um thread por grupo (`thread_id` = JID).
+- **Histórico:** últimas 12 falas, mensagens e respostas do assistente (`app/memory/historico.py`). É o que permite entender "ela", "essa consulta" e "sim, foi". O Roteador vê só as 4 últimas.
+- **Um compromisso em aberto por cuidador** (`abertos`). O esquecido sai sozinho em `limpar` (`vigentes`): data que já passou ou 7 dias sem mensagem.
+- **Gravou e não sobrou nenhum em aberto** → o thread inteiro é apagado: a conversa some, o compromisso fica no banco.
+- **Texto cru não fica salvo:** `limpar` zera a mensagem; rascunhos da LLM nunca entram no estado.
+- **`RETER_HISTORICO=1`** desliga a limpeza para inspecionar o grafo. **Só em desenvolvimento, com dados fictícios.**
+
+**Armadilha verificada:** o `SqliteSaver` **não implementa** `prune()`, `delete_for_runs()` nem `copy_thread()` — levantam `NotImplementedError`. O único método de limpeza que funciona é `delete_thread(thread_id)`.
+
+---
+
+## 8. Estrutura de pastas
 
 ```text
-"a vó helena tem uma consulta amanhã"           → tipo, pessoa, data
-"é uma consulta com cardiologista, às 15h"      → especialidade, horário
-"a maysa a acompanhará"                         → responsável
+app/
+├── main.py              # FastAPI; monta o índice do Guia ao subir
+├── routes/              # ENTRADA: todos os endpoints HTTP
+│   ├── agente.py        #   POST /agente, GET /saude
+│   └── oauth.py         #   /autorizar, /oauth2callback
+├── agents/              # os 3 agentes
+│   ├── roteador.py
+│   ├── secretario.py
+│   └── especialista.py
+├── graph/               # orquestração
+│   ├── estado.py
+│   └── grafo.py
+├── tools/               # só tools que os agentes chamam
+│   ├── agenda.py
+│   ├── consultar_agenda.py
+│   └── pega_contexto.py
+├── memory/
+│   ├── conversas.py     #   checkpointer
+│   └── historico.py     #   últimas 12 falas
+├── rag/RAG.py           # índice do Guia
+├── integrations/        # SAÍDA: chamadas a APIs externas
+│   └── calendario.py    #   Google Calendar
+├── database/
+│   ├── banco.py         #   conexao e schema
+│   ├── grupos.py
+│   ├── cuidadores.py
+│   ├── idosos.py
+│   ├── compromissos.py
+│   └── tokens.py
+├── schemas/
+│   ├── compromisso.py   #   modelo Pydantic, formatos, datas
+│   └── mensagem.py      #   corpo e resposta do POST /agente
+├── config/
+│   ├── configuracoes.py #   .env, caminhos, limites
+│   └── modelo_llm.py    #   obter_llm(): o mesmo cliente Groq para todos
+└── rede-neural/         # LSTM de detecção de queda (à parte do grafo)
 ```
 
-Cada extração está correta **para a sua mensagem**. O que junta as três é o checkpointer do LangGraph (`app/graph/grafo.py:109`) mais o nó `fundir` (`app/graph/nos.py:141`).
+**Dependências só descem:** `routes → graph → agents → tools → database / integrations / rag`. Nenhum agente chama outro; o Especialista importa do Secretário só a função `validar_resposta` e o texto `IDOSOS_DO_GRUPO` (para cada regra existir em um lugar só).
 
-### `thread_id`: o JID do grupo
+---
 
-O `bot.js` manda o JID do grupo junto com a mensagem; a rota repassa; o `processar()` usa como `thread_id`. É isso que separa a conversa de uma família da de outra — sem ele, todos os grupos dividiriam um thread só e o compromisso de uma família apareceria na resposta de outra.
+## 9. Como rodar
 
-O estado fica em `dados/conversas.sqlite`, **fora do repositório** (`.gitignore`): contém dado de saúde (`CLAUDE.md` §8).
+Todos os comandos **da raiz do projeto**. No PowerShell troque `/` por `\` (no Bash, `\` é escape e o comando falha).
 
-### `fundir`: acumular sem sobrescrever
-
-Código determinístico, sem LLM. A regra é conservadora:
-
-- Campo que a mensagem nova informa, entra.
-- Campo que ela deixa nulo, **preserva o valor anterior**. Quem não mencionou o horário não está cancelando o horário.
-- Campo que ela **contradiz**, não funde: marca conflito.
-
-A contradição é tratada em `perguntar_conflito` (`app/graph/nos.py:181`), que responde ao grupo sem alterar nada:
-
-```text
-Esta informacao nao bate com o que ja estava combinado
-(data: antes 2026-11-20, agora 2026-11-25). Isso e uma remarcacao do
-mesmo compromisso ou um compromisso diferente? Nada foi alterado ate
-alguem confirmar.
-```
-
-Fundir no escuro misturaria duas consultas numa só — exatamente a duplicidade que o `CLAUDE.md` §4 manda evitar. Perguntar é a resposta honesta enquanto o sistema não souber distinguir remarcação de compromisso novo.
-
-Quais campos contam como contradição está em `CAMPOS_EXCLUDENTES` (`app/graph/estado.py:29`). `responsavel` fica de fora de propósito: trocar quem acompanha é combinação normal do grupo, não sinal de que mudou o compromisso.
-
-### `encerrar`: quando o thread recomeça
-
-Em `app/graph/nos.py:198`. O compromisso fecha quando não falta nenhum campo obrigatório **e** há responsável. A partir daí, a próxima mensagem do grupo começa um compromisso novo em vez de somar neste.
-
-O responsável entra na conta embora não seja obrigatório: o assistente acabou de perguntar quem acompanha, e encerrar antes da resposta chegar faria o "eu levo ela" seguinte cair num compromisso novo e vazio.
-
-**Fechado não significa agendado.** Nada foi gravado em agenda nenhuma.
-
-### Quem é "eu"
-
-O `bot.js` manda também o `pushName` de quem escreveu. Sem ele, "eu levo ela" não preenche responsável nenhum — e está certo assim: "eu" não identifica ninguém, e o `CLAUDE.md` §6 proíbe atribuir a tarefa a alguém sem confirmação. Com o autor, a regra (4a) do prompt resolve a primeira pessoa: quem aceitou é quem escreveu.
-
-O nome do autor **não vai para o log**: é dado pessoal (`CLAUDE.md` §8).
-
-### Histórico do grupo
-
-O estado guarda as **últimas 12 falas** do grupo (`MAX_HISTORICO`, `app/graph/estado.py:49`), contando mensagens e respostas do assistente. Elas vão no prompt do Agente 1 (`HISTORICO`, `app/graph/prompts.py:118`).
-
-As respostas do assistente entram junto de propósito: sem elas, o agente não tem como saber que uma fala curta — "sim, foi" — está respondendo a uma pergunta dele.
-
-O limite existe por dois motivos. O prompt cresce a cada fala guardada, e no free tier do Groq (8000 TPM) isso vira erro 429 rápido. E conversa gravada é conteúdo bruto, que o `CLAUDE.md` §8 manda evitar — guardar as últimas falas resolve a referência sem virar arquivo da vida do grupo.
-
-O histórico **informa, não decide**. A fonte de verdade continua sendo o `compromisso` estruturado, validado pelos guardrails. O prompt diz ao agente para usar as falas só para entender a quem a mensagem se refere, não para reextrair dado antigo.
-
-### Remarcação: fechando o ciclo do conflito
-
-A pergunta de conflito era um beco sem saída — o assistente perguntava "é remarcação ou compromisso diferente?" e ninguém conseguia responder. Agora responde, por duas vias:
-
-| Via | Quando | Onde |
-| --- | --- | --- |
-| Campo `remarcacao` na extração | a própria mensagem diz que mudou: "na verdade é dia 25" | `app/compromisso.py`, modelo `Compromisso` |
-| `confirma_remarcacao()` | a mensagem confirma a pergunta do assistente: "sim, foi remarcado" | `app/compromisso.py:59` |
-
-A segunda via é regex, não LLM — e isso foi aprendido na prática. Tentar pelo prompt falhou duas vezes: com o bloco do histórico junto, que manda não trazer dado de fala antiga, o `gpt-oss-20b` devolvia `remarcacao: false` mesmo com a pergunta explícita no prompt. Reconhecer "sim" depois de uma pergunta é casamento de padrão curto, não julgamento.
-
-A negativa vem primeiro no `confirma_remarcacao()`: "não, é outro exame" contém "outro" e não pode ser lido como confirmação.
-
-Para a confirmação ter o que aplicar, a extração rejeitada fica guardada em `pendente` (`app/graph/estado.py`). Sem isso, "sim, foi remarcado" não teria efeito — a data nova já teria sido descartada no turno do conflito. Foi exatamente o bug observado no primeiro teste.
-
-### Limpeza: o que fica gravado
-
-O checkpointer grava um checkpoint **por passo do grafo**, não por mensagem. Medido: 5 mensagens no mesmo grupo geraram 44 checkpoints e 663 KB. E o estado inclui o campo `mensagem` — ou seja, sem limpeza o texto cru da conversa, o nome da pessoa idosa e a especialidade médica ficam em disco, junto com todas as tentativas reprovadas pelos guardrails.
-
-Duas medidas, nos dois momentos:
-
-| Quando | O quê | Onde |
-| --- | --- | --- |
-| Fim de **toda** execução | nó `limpar` guarda a troca no histórico e zera `mensagem`, `extracao_bruta` e `resposta_bruta` | `app/graph/nos.py:366` |
-| Compromisso **encerrado** | `memoria.delete_thread(thread)` apaga checkpoints e writes daquele grupo | `app/graph/grafo.py`, no fim de `processar()` |
-
-Nota de honestidade: desde que o histórico entrou, **o texto das últimas 12 falas fica gravado**. O `limpar` zera o campo `mensagem` da execução atual, mas a mesma fala já foi copiada para o histórico. O que a limpeza garante hoje é o teto — 12 falas, não a conversa inteira — e o apagamento total quando o compromisso encerra.
-
-O `limpar` preserva `resposta` e `extracao` de propósito: o `processar()` lê os dois **depois** do `invoke`, para o retorno e para o log da rota. E preserva `compromisso` e `encerrado`, que são o que a próxima mensagem precisa.
-
-Apagar o thread encerrado não muda comportamento nenhum: com `encerrado = True` o `fundir` já partia do zero, então aquele thread nunca mais seria lido. **Mas apaga de vez** — perguntar depois "quando foi a consulta da vó?" não tem resposta. Decisão consciente; o caminho para mudar isso está na §8.
-
-O `delete_thread` roda em `try/except`: falha de limpeza não pode derrubar uma resposta já pronta. O log registra só o tipo do erro, nunca o conteúdo.
-
-**Ressalva honesta:** apagar linhas no SQLite libera as páginas, mas não encolhe o arquivo — os bytes antigos continuam lá até um `VACUUM` reescrever o banco. Nenhuma consulta os devolve, mas quem abrir o arquivo com um editor binário pode encontrá-los. Para o protótipo, com dados fictícios, está bem; antes de dados reais, o `VACUUM` precisa entrar numa rotina.
+**API:**
 
 ```bash
-./.venv/Scripts/python.exe -c "import sqlite3; sqlite3.connect('dados/conversas.sqlite', isolation_level=None).execute('vacuum')"
-```
-
-### `RETER_HISTORICO=1`
-
-Desliga as duas medidas. Com ela, o banco guarda cada passo de cada execução e nada é apagado — serve para inspecionar o grafo rodando, que é o requisito de explicabilidade do `CLAUDE.md` §9.
-
-```bash
-RETER_HISTORICO=1 ./.venv/Scripts/python.exe -m uvicorn app.main:app --reload --port 8000
-```
-
-**Só em desenvolvimento, com dados fictícios.** Ligada, o texto cru das conversas volta a ficar gravado.
-
-### Contexto para o Agente 1
-
-Quando há compromisso em aberto, ele vai no prompt do Agente 1 (`CONTEXTO_EM_ABERTO`, `app/graph/prompts.py:100`). Sem isso o agente lê cada mensagem isolada e "a maysa a acompanhará" vira `conversa` — sozinha, a frase não fala de saúde nenhuma.
-
----
-
-## 2. Agente 1 — Intérprete de Compromissos
-
-Persona em `app/agents/interprete.py`, instruções em `PROMPT_INTERPRETAR` (`app/graph/prompts.py:17`), execução no nó `interpretar()` (`app/graph/nos.py:83`).
-
-- **Entrada:** o texto cru da mensagem + a data de hoje
-- **Trabalho:** ler e separar o que foi dito do que só parece provável
-- **Saída:** um JSON, nada mais
-
-```json
-{
-  "tipo": "consulta",
-  "pessoa_idosa": "Dona Helena",
-  "especialidade": "cardiologia",
-  "data": "2026-10-29",
-  "horario": "15:00",
-  "local": "clinica do centro",
-  "responsavel": null,
-  "classificacao": "cuidado"
-}
-```
-
-Repare no `responsavel: null`. A mensagem citou a consulta, mas ninguém se ofereceu pra levar. A regra (4) do prompt (`app/graph/prompts.py:28`) diz: _mencionar uma pessoa não é o mesmo que ela ter aceitado_. Campo vazio é corrigível; campo inventado manda a família pro lugar errado.
-
-### O que conta como compromisso
-
-O campo `classificacao` tem três valores, definidos na regra (5) do prompt:
-
-| Valor            | Quando                                                                                                          | Exemplo                             | O que o grupo recebe              |
-| ---------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------- | --------------------------------- |
-| `cuidado`        | consulta, exame, retorno, vacina, fisioterapia, terapia, cirurgia, internação, entrega ou troca de medicação     | "consulta no cardiologista quinta"  | resumo + o que falta              |
-| `fora_do_escopo` | compromisso futuro que não é de cuidado da pessoa idosa                                                          | "reunião de trabalho quinta às 10h" | "isto está fora do que acompanho" |
-| `conversa`       | comentário, pergunta ou relato do que já passou, sem nada combinado                                              | "o almoço de domingo estava ótimo"  | "nenhum compromisso identificado" |
-
-Só em `cuidado` os demais campos são preenchidos; nos outros dois ficam todos nulos.
-
-É também esse campo que decide o caminho no grafo (`rumo_apos_extracao()`, `app/graph/nos.py:210`). Em `fora_do_escopo` e `conversa` a resposta é um texto fixo de `RESPOSTA_FIXA` (`app/graph/prompts.py:105`) e o Agente 2 nem roda. Na versão em CrewAI isso custava uma chamada de LLM inteira para devolver uma frase que nunca muda.
-
-A separação entre os dois últimos existe para o assistente não responder "nenhum compromisso identificado" a quem acabou de combinar um compromisso — seria errado e confuso — nem se oferecer para organizar agenda de trabalho, que não é o escopo do projeto (`CLAUDE.md` §1 e §11.2).
-
-O valor padrão do campo é `conversa` (`app/compromisso.py:53`). Se a LLM omitir a chave, o sistema não age — a falha cai para o lado de não fazer nada.
-
-### Guardrail `validar_extracao`
-
-Em `app/compromisso.py:116`, chamado pelo nó de mesmo nome (`app/graph/nos.py:103`). Roda **depois** da LLM e **não é IA** — é código determinístico:
-
-1. Tenta ler o JSON com `json_repair`, que tolera as falhas comuns de LLM: cerca de markdown, vírgula sobrando, aspas trocadas.
-2. Valida contra o modelo Pydantic `Compromisso` (`app/compromisso.py:39`).
-3. Checa formato e coerência: data `AAAA-MM-DD`, horário `HH:MM`, **e rejeita data no passado**.
-4. Falhou? Devolve `(False, "mensagem de erro")`, o erro vai para o estado e a aresta condicional **manda o fluxo de volta ao nó `interpretar`** — até `MAX_TENTATIVAS` execuções (`app/graph/estado.py:20`, hoje 3: a primeira mais duas correções). Na reexecução a saída reprovada e o motivo entram na conversa com a LLM (`_conversar()`, `app/graph/nos.py:54`), então o agente vê o próprio erro em vez de tentar de novo no escuro.
-5. Esgotou as tentativas? O fluxo vai para `falha_extracao`, o compromisso fica nulo e o grupo recebe um pedido de reescrita. Melhor do que seguir com um dado que não passou na validação.
-6. Passou? Devolve o JSON normalizado. É exatamente esse texto que o Agente 2 recebe.
-
-É aqui que "quinta-feira" vira `2026-10-29` com segurança: o prompt passa a data de hoje como referência e o guardrail confere que o resultado é uma data real e futura.
-
----
-
-## 3. Agente 2 — Coordenador de Cuidados
-
-Persona em `app/agents/coordenador.py`, instruções em `PROMPT_COORDENAR` (`app/graph/prompts.py:60`), execução no nó `coordenar()` (`app/graph/nos.py:128`).
-
-Ele só roda quando `classificacao` é `cuidado`. Nos outros dois casos o grafo desvia para `resposta_fixa` e ele nem é chamado.
-
-- **Entrada:** a saída do Agente 1 — o JSON, lido do campo `compromisso` do estado
-- **Trabalho:** resumir o que foi entendido e perguntar o que falta
-- **Saída:** um texto curto, até 4 frases, em português
-
-O output do Agente 1 é o input do Agente 2. Ele **não vê a mensagem original** — só os dados já extraídos e validados. Isso é de propósito: assim ele não pode "reinterpretar" e reintroduzir um detalhe que o Agente 1 descartou.
-
-```text
-O compromisso e uma consulta de cardiologia para Dona Helena,
-dia 05 de novembro de 2026, as 15:00, na clinica do centro.
-Quem podera acompanha-la nesse dia?
-```
-
-Enquanto a tool não confirmar uma gravação, o texto não pode dizer "está marcada": `marcada` está no regex do `validar_resposta` e a resposta é rejeitada.
-
-Três obrigações:
-
-- **Pedir o que falta.** Se `data` ou `horario` estão nulos, pergunta. Se não há `responsavel`, pergunta quem pode acompanhar — e **nunca escolhe alguém**.
-- **Escrever a data por extenso.** O compromisso chega com dois campos: `data` em `AAAA-MM-DD`, que é o que a tool aceita, e `data_por_extenso`, que é o que vai no texto. O agente copia cada uma; não recalcula nenhuma.
-- **Não mentir sobre agendamento.** Só pode afirmar que gravou se a tool devolver confirmação.
-
-### A tool `agenda`
-
-`app/tools/agenda.py`, anexada ao agente 2 no nó `coordenar` via `bind_tools`. **Quem decide chamá-la é a LLM**, no meio da resposta, como era no CrewAI. Quatro ações: `criar`, `consultar`, `alterar`, `deletar`.
-
-```text
-compromisso no prompt → LLM decide chamar → tool grava ou recusa
-                      → LLM conta ao grupo → guardrail confere
-```
-
-Teto de 2 voltas (`MAX_CHAMADAS`). O retorno da tool fica em `gravacao`, no estado — é a única prova de que algo foi gravado.
-
-O agente escolhe a ação e os campos, **nunca SQL**. E como quem preenche os argumentos é uma LLM, toda escrita é verificada dentro da tool antes de ir ao banco:
-
-| Verificação | Efeito |
-| --- | --- |
-| `tipo`, `pessoa_idosa`, `data`, `horario` presentes | sem isso, recusa |
-| **`responsavel` presente** | sem isso, recusa e manda perguntar ao grupo |
-| data em `AAAA-MM-DD`, existente no calendário, não no passado | recusa |
-| mesmo tipo + pessoa + data + horário já ativo | recusa como duplicata |
-| `deletar` | vira `status = 'cancelado'`; a linha não some |
-
-A exigência de `responsavel` **não vinha da branch `agente_tool`** — foi acrescentada aqui. Sem ela o compromisso era gravado assim que tivesse data e hora, antes de alguém aceitar acompanhar, o que contraria o `CLAUDE.md` §6: _o sistema não deve decidir sozinho quem será obrigado a levar a pessoa idosa_.
-
-#### Onde os compromissos ficam
-
-`app/tools/banco.py` escolhe o banco pela `DATABASE_URL` — é o único arquivo que sabe que há dois:
-
-| `DATABASE_URL` | Banco | Precisa instalar |
-| --- | --- | --- |
-| começa com `postgresql://` | o container do `compose.yml` | Docker + `psycopg[binary]` |
-| não definida | `dados/agenda.sqlite` | nada |
-
-O SQL é escrito uma vez com `?`, e o marcador vira `%s` no Postgres. Os dois caminhos ficam exercitados porque o time usa os dois.
-
-### Guardrail `validar_resposta`
-
-Em `app/compromisso.py`, chamado pelo nó de mesmo nome. Procura "agendei", "marquei", "registrei", "criado", "cadastrei", "coloquei na agenda" — **e só reprova quando a tool não confirmou nada** nesta mensagem. Rejeitou? A aresta condicional manda o fluxo de volta ao `coordenar` com o motivo, como no guardrail do Agente 1.
-
-O que decide é o campo `gravacao` do estado, preenchido com o retorno da tool — **não o que a LLM diz ter feito**. É o `CLAUDE.md` §4: _nunca informar que agendou se a API não confirmar a criação_.
-
-> Na branch `agente_tool` esse guardrail contradizia a instrução dada ao agente: ele mandava informar o resultado da tool e ao mesmo tempo barrava as palavras para isso. Escapava por uma brecha — "criado" não estava na lista.
-
----
-
-## 4. `app/compromisso.py` — a metade sem IA
-
-Os três agentes compartilham este arquivo. Ele não chama LLM nenhuma: é Python comum, com Pydantic e expressões regulares. Mesma entrada, mesma saída, sempre.
-
-A divisão de responsabilidade entre os dois arquivos é a ideia central do projeto:
-
-> O prompt, em `graph/prompts.py`, **pede** para o agente não adivinhar. O `compromisso.py` **verifica** que ele não adivinhou.
-
-Pedido é sugestão — um prompt pode ser ignorado por uma LLM num dia ruim. Verificação é garantia.
-
-### O contrato de dados
-
-A classe `Compromisso` (`app/compromisso.py:39`) declara quais campos existem e de que tipo. Se a LLM inventar um campo ou trocar um tipo, a falha aparece aqui, não três camadas adiante.
-
-```python
-OBRIGATORIOS = ("tipo", "pessoa_idosa", "data", "horario")
-```
-
-São os quatro campos sem os quais o compromisso não poderá ser agendado mais tarde. `local`, `especialidade` e `responsavel` ficam de fora de propósito: a falta deles não impede o agendamento, só exige uma pergunta ao grupo.
-
-### Os dois guardrails
-
-| Função | Valida a saída de | Rejeita |
-| --- | --- | --- |
-| `validar_extracao` (`:116`) | Agente 1 | JSON malformado, campo inválido, data fora do formato, **data no passado** |
-| `validar_resposta` (`:163`) | Agente 2 | resposta vazia ou curta demais; texto que afirme ter agendado, marcado ou registrado |
-
-Ambos devolvem `(True, saida_normalizada)` ou `(False, "explicação do erro")`. No segundo caso a aresta condicional **devolve o fluxo ao nó do agente** com a explicação no estado, até o limite de `MAX_TENTATIVAS`.
-
-Exemplo concreto: a LLM interpreta "quinta-feira" como uma data que já passou. O guardrail barra e responde ao agente _"data no passado: 2026-10-22"_. Ele recalcula com essa informação.
-
-Detalhamento de cada um nas seções [§2](#2-agente-1--intérprete-de-compromissos) e [§3](#3-agente-2--coordenador-de-cuidados).
-
-### Utilitários
-
-| Função | Para quê |
-| --- | --- |
-| `hoje()` | data corrente no fuso de São Paulo — referência para "amanhã", "quinta-feira" |
-| `faltantes()` | quais campos obrigatórios ainda estão vazios; usado por `app/routes/agente.py` |
-| `interpretar_json()` | lê o JSON da LLM tolerando cerca de markdown, vírgula sobrando e aspas trocadas |
-| `data_por_extenso()` | converte `2026-11-11` em "11 de novembro de 2026" para a resposta ao grupo |
-
-`data_por_extenso()` existe por causa de um erro observado: a conversão era regra de prompt e a LLM trocava o dia — o compromisso trazia `2026-11-11` e a resposta saía "07 de novembro de 2026". Escrever a data é conversão mecânica, não julgamento; em código o resultado é sempre o mesmo. O prompt do Agente 2 agora só manda copiar o que já vem pronto.
-
-### Por que mora fora do `graph/`
-
-Três razões práticas:
-
-1. **Testável sem LLM.** Dá para verificar toda a lógica de validação sem gastar uma chamada à API nem depender da variação de temperatura do modelo.
-2. **Um lugar só.** Os dois nós de guardrail e a rota da API usam as mesmas regras. Duplicar daria divergência.
-3. **Sobrevive à troca de framework.** O arquivo não importa nada de framework de agentes. Isso deixou de ser teoria: na migração de CrewAI para LangGraph, `compromisso.py` atravessou praticamente intacto — só os docstrings mudaram. Toda a parte que impede o sistema de inventar dado continuou valendo.
-
----
-
-## 5. Por que três agentes e não um
-
-Papéis diferentes, falhas diferentes.
-
-| Agente          | Como ele erra                        | O que pega o erro                                        |
-| --------------- | ------------------------------------ | -------------------------------------------------------- |
-| 1 — Intérprete  | Extrai dado errado, inventa data     | `validar_extracao`: Pydantic + formato + data no passado |
-| 2 — Coordenador | Promete o que não fez, grava cedo    | `validar_resposta` + as checagens dentro da tool          |
-| 3 — Consultor   | Responde saúde de memória, sem fonte | `validar_orientacao`: exige página citada, veta dose     |
-
-Um agente único misturaria tudo num prompt só, e qualquer validação teria que adivinhar qual parte falhou. Separando, cada guardrail sabe exatamente o que está checando e a aresta de retry devolve o fluxo só à etapa quebrada.
-
-O 3 é separado do 2 por um motivo a mais: as personas se contradizem. O Coordenador existe para **não** opinar sobre saúde; o Consultor existe para repassar o que o material de saúde diz. Numa persona só, seriam ordens opostas para a mesma LLM.
-
-Atende com folga o requisito acadêmico de **pelo menos dois agentes de IA colaborando** (`CLAUDE.md` §9).
-
----
-
-## 6. Como rodar
-
-Dois processos, em dois terminais.
-
-### Terminal 1 — API dos agentes
-
-Na raiz do projeto (`challenge-2/`):
-
-```bash
-# Bash / Git Bash
 ./.venv/Scripts/python.exe -m uvicorn app.main:app --reload --port 8000
 ```
 
-```powershell
-# PowerShell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000
-```
+Espere o índice do Guia (`[RAG] índice carregado`, ou `[RAG] ... trechos indexados` na primeira vez) e confirme com `curl http://localhost:8000/saude`. Para ver o conteúdo no log (só com dados fictícios): `DEBUG_AGENTES=1` antes do comando.
 
-Confirme com `curl http://localhost:8000/saude` → `{"status":"ok"}`.
-
-Por padrão o terminal mostra só metadados — se identificou compromisso e quais campos faltam. O conteúdo da conversa **não vai para o log**: são dados de saúde e dados pessoais (`CLAUDE.md` §8). Para ver tudo durante o desenvolvimento:
+**Bot:**
 
 ```bash
-DEBUG_AGENTES=1 ./.venv/Scripts/python.exe -m uvicorn app.main:app --reload --port 8000
+cd whatsapp-bot && node bot.js
 ```
 
-### Terminal 2 — Bot do WhatsApp
+Na primeira vez, leia o QR code com o WhatsApp do celular (Aparelhos conectados). A sessão fica em `whatsapp-bot/auth/`.
+
+**Sem WhatsApp:**
 
 ```bash
-cd whatsapp-bot
-node bot.js
+curl -s localhost:8000/agente -H "Content-Type: application/json" \
+  -d '{"mensagem": "a vo tem consulta no cardiologista quinta as 15h", "grupo": "teste-1", "autor": "Responsavel A"}'
 ```
 
-Na primeira vez aparece um QR code no terminal — leia com o WhatsApp do celular. A sessão fica salva em `whatsapp-bot/auth/`.
+`tests/` e `scripts/` não são versionados: ficam só na máquina de quem desenvolve.
 
-### Rodar os agentes sem WhatsApp
-
-Com a API no ar, dá para chamar direto, sem o bot:
+**Testes** (LLM, Guia e Google falsos; banco temporário):
 
 ```bash
-curl -X POST http://localhost:8000/agente \
-  -H "Content-Type: application/json" \
-  -d '{"mensagem": "a vo Helena tem consulta no cardiologista quinta as 15h", "data_mensagem": "2026-10-29"}'
+./.venv/Scripts/python.exe -m pytest
 ```
 
-Todos os comandos rodam **da raiz do projeto**. É de lá que o `.env` é encontrado e que o pacote `app` fica importável — rodar de dentro de `app/` faz o `load_dotenv()` não achar a chave, e a falha só aparece na primeira chamada ao Groq.
+**Avaliação do Roteador** (LLM real, 32 mensagens rotuladas em `scripts/mensagens_roteador.csv`):
 
-### Barras invertidas
+```bash
+./.venv/Scripts/python.exe scripts/avaliar_roteador.py
+```
 
-PowerShell usa `\`, Bash usa `/`. No Bash a barra invertida é caractere de escape — `.\.venv\Scripts\python.exe` vira `..venvScriptspython.exe` e o comando falha.
+**Banco:**
+
+```bash
+sqlite3 -header -column dados/agenda.sqlite "SELECT c.id, c.tipo, c.especialidade, i.nome AS idoso, c.data, c.horario, cu.nome AS responsavel, c.status FROM compromissos c JOIN idosos i ON i.id = c.idoso_id LEFT JOIN cuidadores cu ON cu.id = c.responsavel_id ORDER BY c.id;"
+```
 
 ---
 
-## 7. Quando o bot parece não reagir
+## 10. Quando o bot parece não reagir
 
-O bot **ignora mensagem comum de propósito** (`bot.js:130`):
+Rode com `DEBUG_BOT=1 node bot.js`: o terminal mostra cada evento recebido (só metadados) e o estado da conexão.
 
-```js
-// Aciona os agentes apenas com o comando, para nao chamar
-// a API a cada mensagem do grupo
-if (!conteudo.startsWith(COMANDO)) continue;
-```
+| Sintoma | Causa | O que fazer |
+| --- | --- | --- |
+| `Reconectando...` em loop, `statusCode: 405` | versão do WhatsApp Web recusada | o bot já busca a versão atual; se voltar, verificar se a busca falhou |
+| Nenhum `[debug] upsert` ao mandar mensagem | o WhatsApp não entrega ao aparelho do bot | parear de novo: desconectar o aparelho no celular, apagar `whatsapp-bot/auth/`, ler o QR |
+| `upsert` com `tem texto: false` | mensagem não descriptografada | parear de novo (mesmo passo acima) |
+| Sua própria mensagem chega como `type: append` | nesta versão do WhatsApp, o que o seu número envia pelo celular não chega como `notify` | testar com **outra pessoa** do grupo; o modo `RESPONDER_PROPRIAS=1` não cobre esse caso |
+| Erro `processing offline notification` logo ao conectar | o Baileys falha ao ler eventos de grupo acumulados | inofensivo: o bot segue funcionando |
 
-Três condições para o bot processar uma mensagem:
-
-| Condição                      | Onde         | Falha silenciosa?                                |
-| ----------------------------- | ------------ | ------------------------------------------------ |
-| Começar com `!agenda`         | `bot.js:130` | Não — o log da linha 109 ainda aparece           |
-| Ser de um **grupo** (`@g.us`) | `bot.js:102` | **Sim** — conversa direta não loga nada          |
-| Não ser do próprio número     | `bot.js:97`  | **Sim** — mensagem sua é descartada antes do log |
-
-As duas últimas descartam a mensagem **antes** do `console.log`. Se não aparece absolutamente nada no terminal, a causa provável é uma delas — não o comando.
-
-Para testar sozinho, mandando do seu próprio número:
-
-```bash
-RESPONDER_PROPRIAS=1 node bot.js
-```
-
-Teste mais curto, só para ver se o bot escuta o grupo: mande `!ping` → responde "Bot funcionando!".
+O bot só processa mensagens de **grupo** (`@g.us`) que comecem com `!cuidador`. Outros comandos com `!` são ignorados.
 
 ---
 
-## 8. O que ainda não existe
+## 11. O que ainda não existe
 
-Nada aqui está decidido contra — é escopo não implementado.
+- **Mais de um compromisso em aberto do mesmo cuidador.** Cada cuidador tem um; se ele anuncia outro antes de gravar o primeiro, "não, é outro exame" mantém o antigo e descarta o novo.
+- **Expurgo do histórico abandonado.** O compromisso esquecido sai de `abertos` em 7 dias, mas o histórico de um grupo que nunca grava fica guardado; o `SqliteSaver` não lista threads por data.
+- **Apagar os próprios dados pelo grupo.** Hoje só à mão, no banco.
+- **Link de autorização vai no grupo.** O convite é assinado com `OAUTH_SEGREDO` (não dá para trocar o cuidador na URL), mas é enviado no grupo: outro membro que clicar antes autoriza a própria agenda no lugar do cuidador. Enviar no privado resolve.
+- **LID × telefone.** Se o WhatsApp mandar o mesmo participante ora por LID, ora por telefone, ele vira dois cuidadores. O bot prefere sempre o LID.
+- **Tempo de transporte** (C4: Secretário): sem API de mapas, a LLM teria que chutar.
+- **Rede neural no fluxo de mensagens.** O LSTM de detecção de queda (`app/rede-neural/`) não está ligado ao grafo nem ao diagrama C4.
+- **Contêineres e `PostgresSaver`.** O checkpointer é SQLite local mesmo com `DATABASE_URL` Postgres.
+- **Sair da `langchain-community`.** Usada só pelo `PyPDFLoader`, e sendo descontinuada.
 
-- **Calendário de verdade.** Os compromissos são gravados numa tabela própria, não numa agenda que a pessoa abre no celular. Google Calendar e Outlook continuam em aberto — `CLAUDE.md` §10.
-- **Resolver o conflito pela conversa.** Quando a mensagem nova contradiz o combinado, o assistente pergunta se é remarcação ou compromisso novo — mas **não há como responder**. Dizer "é remarcação" na mensagem seguinte gera outra extração, que esbarra no mesmo conflito. Falta um caminho que leia a resposta do grupo e aplique a decisão. É a maior lacuna de hoje.
-
-- **Mais de um compromisso aberto por grupo.** O thread guarda um só. Duas consultas em aberto ao mesmo tempo caem no caminho do conflito, uma de cada vez. Suportar vários exige identificador por compromisso, não por grupo — `CLAUDE.md` §4 e §7.7.
-
-- **"É outro compromisso" descarta o segundo.** Quando o grupo nega a remarcação — "não, é outro exame" —, o sistema mantém o compromisso antigo e **joga fora o novo, em silêncio**. O certo seria abrir um segundo compromisso, mas o thread guarda um só. Mesma raiz do item abaixo.
-
-- **Consultar compromisso antigo pela conversa.** O `!compromisso` já lista o que está gravado, mas perguntar "quando é a consulta da vó?" em texto livre ainda cai como `conversa`: não existe intenção de consulta no grafo. A tool tem a ação `consultar` e o agente 2 pode chamá-la, mas só no caminho do `!agenda`.
-
-- **Expurgo de conversa abandonada.** Grupo que começa um compromisso e nunca termina mantém o thread para sempre — o `delete_thread` só roda quando encerra. Varrer por idade exigiria listar threads por data, que o `SqliteSaver` não expõe.
-- **Atualização e cancelamento.** Remarcação é detectada (vira conflito) mas não aplicada; cancelamento não é reconhecido. `CLAUDE.md` §7 item 7.
-- **Rede neural.** O requisito `CLAUDE.md` §9 pede uma. Hoje a classificação "é compromisso ou não" é feita pela LLM, no campo `classificacao` — não por um modelo treinado pela equipe.
-- **Autorização.** Não há checagem de quem pode acionar o comando, nem de permissão de acesso à agenda de alguém. `CLAUDE.md` §6 e §11.7.
-- **MLOps.** Requisito `CLAUDE.md` §9, ainda não iniciado. A base de conhecimento, do mesmo item, existe desde o Agente 3.
-- **Índice do Guia persistido.** É remontado a cada vez que a API sobe. Salvar em disco cortaria o tempo de startup, mas exige versionar o índice ou gerá-lo num passo à parte.
-- **Sair da `langchain-community`.** O Agente 3 a usa só pelo `PyPDFLoader`, e a própria LangChain está descontinuando o pacote. Trocar por `pypdf` direto são ~10 linhas.
+Decisões pendentes estão em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md) §13.
 
 ---
 
-## 9. Dependências externas
+## 12. Dependências externas
 
-- **LLM:** `openai/gpt-oss-20b`, via Groq, pelo `langchain-groq`. Chave em `.env` (`GROQ_API_KEY`), carregada por `load_dotenv()`. O modelo pode ser trocado por `GROQ_MODEL` no ambiente.
-- **`max_tokens=2000`** (`app/graph/nos.py:46`) não é folga: o `gpt-oss-20b` é modelo de raciocínio e gasta parte dos tokens no raciocínio interno. Com limite curto não sobra nada para a resposta e o conteúdo chega vazio.
-- **`reasoning_format="hidden"`** no mesmo lugar. Sem isso o raciocínio do modelo vem junto no campo de conteúdo, o JSON do Agente 1 chega misturado a texto solto e o guardrail reprova uma saída que estava correta.
-- **Banco da agenda:** SQLite por padrão (`dados/agenda.sqlite`, nada a instalar) ou PostgreSQL 16 pelo `compose.yml`, se `DATABASE_URL` estiver definida. O `psycopg[binary]` é opcional e só o segundo caso precisa dele.
-- **Embeddings:** `intfloat/multilingual-e5-base`, pelo `sentence-transformers`, rodando **local**. Nenhuma pergunta do grupo sai da máquina para ser indexada. São ~1 GB entre modelo e `torch`, baixados do HuggingFace na primeira execução.
-- **LangGraph 1.2.20**, **langchain-groq 1.1.3**, **Baileys 7.0.0-rc14** (WhatsApp), **FastAPI/uvicorn**.
-- O parse do JSON fica em `compromisso.py`, e não numa saída estruturada do framework: ele é a fronteira entre a LLM e o resto do sistema, e precisa valer igual qualquer que seja o framework por baixo.
+- **LLM:** `openai/gpt-oss-20b` no Groq, pelo `langchain-groq`. Chave `GROQ_API_KEY` no `.env`; modelo trocável por `GROQ_MODEL`. Configuração em `app/config/modelo_llm.py`:
+  - `max_tokens=2000`: o modelo raciocina antes de responder; com limite curto, a resposta chega vazia;
+  - `reasoning_format="hidden"`: sem isso o raciocínio vaza no conteúdo;
+  - `reasoning_effort="low"`: o raciocínio é a maior parte dos tokens gastos; `GROQ_REASONING_EFFORT=medium` no `.env` volta ao padrão do Groq.
+- **Embeddings:** `intfloat/multilingual-e5-base`, via `sentence-transformers`, local. ~1 GB entre modelo e `torch`.
+- **Banco:** SQLite (padrão) ou PostgreSQL 16 (`compose.yml` + `psycopg[binary]`).
+- **Google:** `google-auth`, `google-auth-oauthlib`, `google-api-python-client`.
+- **LangGraph 1.2.20**, **FastAPI/uvicorn**, **Baileys 7.0.0-rc14**, **pytest**.
 
 ---
 
-## 10. Documentação do LangGraph
-
-Versão em uso: **langgraph 1.2.20**.
-
-### Estrutura e sintaxe
+## 13. Documentação do LangGraph
 
 | Página | O que cobre |
 | --- | --- |
-| [Graph API — control flow](https://docs.langchain.com/oss/python/langgraph/graph-api-control-flow) | sequências, ramificações, **arestas condicionais** e ciclos — a base do que está em `grafo.py` |
-| [`StateGraph.add_conditional_edges`](https://reference.langchain.com/python/langgraph/graph/state/StateGraph/add_conditional_edges) | assinatura exata do método que faz o roteamento e o retry |
-| [Send e Command](https://docs.langchain.com/oss/python/langgraph/graph-api-send-command) | retornar a rota de dentro do nó, em vez de uma função de aresta separada |
-
-### Persistência — o caminho da memória entre mensagens
-
-| Página | O que cobre |
-| --- | --- |
+| [Graph API — control flow](https://docs.langchain.com/oss/python/langgraph/graph-api-control-flow) | sequências, ramificações e arestas condicionais — a base de `grafo.py` |
+| [`StateGraph.add_conditional_edges`](https://reference.langchain.com/python/langgraph/graph/state/StateGraph/add_conditional_edges) | assinatura do método que faz o roteamento |
 | [Persistence](https://docs.langchain.com/oss/python/langgraph/persistence) | checkpointer, `thread_id` e retomada de conversa |
-| [Checkpointers](https://docs.langchain.com/oss/python/integrations/checkpointers) | os backends disponíveis — memória, SQLite, Postgres, Mongo, Redis |
-
-**Armadilha verificada:** o `SqliteSaver` **não implementa** `prune()`, `delete_for_runs()` nem `copy_thread()` — os três existem na classe base e levantam `NotImplementedError`. O único método de limpeza que funciona é `delete_thread(thread_id)`. Vale conferir antes de planejar em cima de qualquer um deles.
-
-### Por onde começar
-
-[Graph API — control flow](https://docs.langchain.com/oss/python/langgraph/graph-api-control-flow). É a página que explica as duas peças centrais daqui: a aresta condicional que roteia por `classificacao` e o ciclo que devolve o fluxo ao agente quando o guardrail reprova.
-
-### Decisão em aberto
-
-O checkpointer é o `SqliteSaver`, com o banco em `dados/conversas.sqlite` (`app/graph/grafo.py:97`). Serve ao protótipo, mas é arquivo local: não sobrevive a deploy em mais de um processo nem tem replicação. Se o projeto sair da máquina de desenvolvimento, a escolha entre Postgres e outro backend volta à mesa — e junto com ela a retenção dos dados de saúde (`CLAUDE.md` §8). Decisão pendente.
+| [Checkpointers](https://docs.langchain.com/oss/python/integrations/checkpointers) | backends disponíveis — memória, SQLite, Postgres, Mongo, Redis |
 
 ---
 
-## 11. Histórico de migração
+## 14. Histórico
 
-O projeto nasceu em **CrewAI 1.15.28** e migrou para **LangGraph 1.2.20**. O que mudou e o que não mudou:
-
-| Antes (CrewAI) | Depois (LangGraph) |
-| --- | --- |
-| `Crew(process=sequential)` com duas `Task` | grafo com nós e arestas condicionais |
-| `Task(context=[anterior])` | campo `compromisso` no `EstadoGrupo` |
-| `guardrail=` + `guardrail_max_retries=2` | nó de validação + aresta que volta ao agente, limitada por `MAX_TENTATIVAS` |
-| Agente 2 respondia até quando não era cuidado | nó `resposta_fixa`, sem LLM |
-| `montar_crew()` a cada pedido | grafo compilado uma vez, estado por `invoke` |
-| `LLM` do CrewAI, via litellm | `ChatGroq`, direto |
-| Memória bloqueada por conflito `mcp` | conflito eliminado; falta decidir o checkpointer |
-
-`app/compromisso.py` atravessou a migração praticamente intacto — só os docstrings mudaram. Era o objetivo declarado na §4: a parte que impede o sistema de inventar dado não depende de framework.
-
-Dois parâmetros do CrewAI não têm equivalente e foram descartados: `max_rpm` (controle de taxa, que passa a ser responsabilidade do cliente HTTP ou do Groq) e `max_iter` (número de passos internos do agente, que no grafo é explícito nas arestas).
+1. **CrewAI 1.15.28** — dois agentes em sequência, guardrails como parâmetro de framework.
+2. **LangGraph 1.2.20** (10/11/2026) — três agentes (Intérprete, Coordenador, Guia) escolhidos por comandos (`!agenda`, `!compromisso`, `!andamento`, `!duvida`); cada etapa de cada agente era um nó do grafo.
+3. **Refatoração para o C4** (30/11/2026) — comando único `!cuidador`, Roteador por LLM, Secretário (Intérprete + Coordenador) e Especialista (Guia + perguntas sobre a agenda); um nó por agente; pastas por responsabilidade; Google Calendar com edição e cancelamento; preparos depois de gravar. Passo a passo em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md).
