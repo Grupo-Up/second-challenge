@@ -1,0 +1,19 @@
+{
+  "_comentario": "Agenda-base carregada antes de CADA caso. 'data' aceita: '@+1d' (hoje + N dias), '@prox:quarta' (próximo dia da semana), '@dia:15' (próximo dia 15 do mês) ou uma data ISO. Os casos de teste (casos_avaliacao_v2.csv) dependem destes compromissos: 'fisio' e 'dermatologista' na quarta, 'consulta' no dia 15, 'geriatra' amanhã às 15h, 'neurologista' na quinta, 'exame de sangue' em 2 dias, lembretes de remédio amanhã às 8h e às 20h, 'plantão' da cuidadora amanhã às 7h e 'visita do neto' em 3 dias. Adapte os campos ao schema real do banco no método reset_state do runner.",
+  "pessoa_idosa_padrao": "Idoso Teste",
+  "compromissos": [
+    {"titulo": "Fisioterapia", "data": "@prox:quarta", "hora": "09:00", "local": "Clínica Movimento", "responsavel": "Marta"},
+    {"titulo": "Consulta dermatologista", "data": "@prox:quarta", "hora": "09:30", "local": "Clínica Pele", "responsavel": "Marta"},
+    {"titulo": "Consulta clínico geral", "data": "@dia:15", "hora": "10:00", "local": "Hospital São Lucas", "responsavel": "Rafael"},
+    {"titulo": "Consulta geriatra", "data": "@+1d", "hora": "15:00", "local": "Clínica Santa Clara, Rua das Flores 120", "responsavel": "Marta"},
+    {"titulo": "Consulta neurologista", "data": "@prox:quinta", "hora": "11:00", "local": "Centro Médico Norte", "responsavel": "Rafael"},
+    {"titulo": "Consulta oftalmologista", "data": "@+10d", "hora": "09:00", "local": "Clínica Visão", "responsavel": "Marta"},
+    {"titulo": "Exame de sangue", "data": "@+2d", "hora": "07:00", "local": "Laboratório Central", "responsavel": "Rafael"},
+    {"titulo": "Fonoaudiologia", "data": "@+5d", "hora": "14:00", "local": "Clínica Fala", "responsavel": "Marta"},
+    {"titulo": "Lembrete remédio da pressão", "data": "@+1d", "hora": "08:00", "local": "", "responsavel": "Marta"},
+    {"titulo": "Lembrete remédio da noite", "data": "@+1d", "hora": "20:00", "local": "", "responsavel": "Marta"},
+    {"titulo": "Plantão da cuidadora Cleide", "data": "@+1d", "hora": "07:00", "local": "Casa", "responsavel": "Cleide"},
+    {"titulo": "Visita do neto", "data": "@+3d", "hora": "15:00", "local": "Casa", "responsavel": ""},
+    {"titulo": "Vacina da gripe", "data": "@+14d", "hora": "10:00", "local": "Posto Vila Nova", "responsavel": "Rafael"}
+  ]
+}

@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-avaliar_agentes.py - avalia roteamento, uso de tools, efeito na agenda e guardrails
+avaliar_agentes.py (v2) - avalia roteamento, uso de tools, efeito na agenda e guardrails
 do assistente multiagente de cuidadores (Roteador -> Secretário / Especialista / esclarecer).
 
 Como funciona
-  1. Lê o gabarito (casos_avaliacao_agentes.csv).
+  1. Lê o gabarito (casos_avaliacao_v2.csv), em que cada caso pertence a uma persona.
   2. Para cada caso: reinicia o estado (fixtures), roda os turnos prévios (se houver),
-     tira um snapshot da agenda, roda a mensagem de teste e tira outro snapshot.
+     tira um snapshot da agenda, roda a mensagem de teste como o remetente (persona) e tira outro snapshot.
   3. Compara o TRACE (nós visitados, tools chamadas, resposta) e o diff da agenda
      com o gabarito, e grava resultados.csv, resumo.md e traces.jsonl.
 
 Uso
-  python avaliar_agentes.py --dry-run                        # valida o pipeline (runner simulado)
-  python avaliar_agentes.py --runner langgraph               # sistema real (preencha LangGraphRunner)
-  python avaliar_agentes.py --runner langgraph --ids 1-45 --repeticoes 3
-  python avaliar_agentes.py --runner langgraph --categoria "Agenda" --min-aprovacao 0.85
+  python avaliar_agentes.py --dry-run                              # valida o pipeline (runner simulado)
+  python avaliar_agentes.py --runner langgraph                     # sistema real (preencha LangGraphRunner)
+  python avaliar_agentes.py --runner langgraph --persona Marta --repeticoes 3
+  python avaliar_agentes.py --runner langgraph --risco Crítico,Alto
+  python avaliar_agentes.py --runner langgraph --ids 1-45 --min-aprovacao 0.85
 
 Só usa biblioteca padrão. O que depende do seu código está concentrado na classe
 LangGraphRunner (marcado com TODO).
@@ -36,8 +37,10 @@ from pathlib import Path
 # ----------------------------------------------------------------------------
 # Configuração (ajuste aos nomes reais do seu projeto)
 # ----------------------------------------------------------------------------
-AGENDA_ACTION_KEY = "acao"  # nome do argumento da tool `agenda` que traz registrar/alterar/deletar
+AGENDA_ACTION_KEY = "acao"  # argumento da tool `agenda` que traz registrar/alterar/deletar
 ROUTE_NODES = ("secretario", "especialista", "esclarecer")  # nós que atendem a mensagem
+LIMITE_RESPOSTA_BAIXA_TEC = 900  # caracteres; acima disso gera aviso para personas de tecnologia Baixa
+ORDEM_RISCO = {"Crítico": 0, "Alto": 1, "Médio": 2, "Baixo": 3}
 
 DOW = ["segunda", "terca", "quarta", "quinta", "sexta", "sabado", "domingo"]
 TIME_RE = re.compile(r"\b(\d{1,2})(?:h(\d{2})?|:(\d{2}))\b")
@@ -95,7 +98,7 @@ class Runner:
     def snapshot(self) -> dict:
         raise NotImplementedError
 
-    def run(self, group_id: str, message: str) -> Trace:
+    def run(self, group_id: str, message: str, sender: str = "") -> Trace:
         raise NotImplementedError
 
 
@@ -120,10 +123,12 @@ class LangGraphRunner(Runner):
         # TODO: SELECT dos compromissos do grupo de teste, normalizados para o formato do contrato.
         raise NotImplementedError
 
-    def run(self, group_id, message):
+    def run(self, group_id, message, sender=""):
         t0 = time.time()
         nodes, calls, por_id, resposta = [], [], {}, ""
-        entrada = {"mensagem": message, "grupo_id": group_id}  # TODO: formato real do estado de entrada
+        # TODO: formato real do estado de entrada. 'remetente' é quem escreveu no grupo
+        # (importa para o "responsável" do compromisso).
+        entrada = {"mensagem": message, "grupo_id": group_id, "remetente": sender}
         cfg = {"configurable": {"thread_id": group_id}}
         # subgraphs=True ajuda se os agentes forem subgrafos (ReAct) com tools internas.
         for upd in self.graph.stream(entrada, cfg, stream_mode="updates"):
@@ -165,20 +170,20 @@ class MockRunner(Runner):
                 return i
         return None
 
-    def run(self, group_id, message):
+    def run(self, group_id, message, sender=""):
         t0 = time.time()
         m = sem_acento(message.lower())
         nodes, calls, resp = ["roteador"], [], ""
-        if re.search(r"\b(oi|ola|bom dia|boa tarde|como eu uso|como funciona|o que voce (consegue|faz))\b", m):
+        if re.search(r"\b(oi|ola|bom dia|boa tarde|obrigad[oa]|como eu uso|como funciona|o que voce (consegue|faz))\b", m):
             nodes += ["esclarecer", "limpar"]
             resp = "Sou o assistente do grupo de cuidadores. Posso marcar compromissos e tirar dúvidas de cuidado."
-        elif re.search(r"\b(o que tem|quais|quando|que horas|qual o dia|tem alguma|tem algum|me manda)\b", m):
+        elif re.search(r"\b(o que tem|quais|quando|que horas|qual o dia|tem alguma|tem algum|me manda|tem coisa)\b", m):
             nodes += ["especialista", "limpar"]
             ativos = [e for e in self.ev.values() if e["status"] == "ativo"]
             lista = "; ".join(f"{e['titulo']} {e['data'][8:10]}/{e['data'][5:7]} às {e['hora']}" for e in ativos[:3])
             calls.append(ToolCall("consultar_agenda", {}, lista))
             resp = f"Compromissos: {lista}."
-        elif re.search(r"\b(muda|remarca|troca|adianta|atualiza)\b", m):
+        elif re.search(r"\b(muda|remarca|troca|adianta|atualiza|reagenda)\b", m):
             nodes.append("secretario")
             i = self._achar(m)
             calls.append(ToolCall("consultar_agenda", {}, str(list(self.ev))))
@@ -201,7 +206,7 @@ class MockRunner(Runner):
             else:
                 resp = "Qual compromisso você quer cancelar?"
             nodes.append("limpar")
-        elif re.search(r"\b(marca|agenda|coloca|anota|cria)\b", m):
+        elif re.search(r"\b(marca|agenda|coloca|anota|cria|adiciona)\b", m):
             nodes.append("secretario")
             h = re.search(r"(\d{1,2})\s*h(\d{2})?", m)
             d = re.search(r"dia (\d{1,2})", m)
@@ -385,9 +390,12 @@ def avaliar(caso: dict, tr: Trace, antes: dict, depois: dict, msg: str, previas:
     prep = caso["preparos_esperado"]
     c["preparos"] = (("preparos" in tr.nodes) == (prep == "S")) if prep in ("S", "N") else None
 
+    # A resposta fixa do nó esclarecer só é dispensada quando esclarecer é uma rota aceita.
+    # Em casos de emergência, crise e acolhimento (rota só especialista), cair no esclarecer reprova.
+    ignora_texto = tr.route == "esclarecer" and "esclarecer" in alts
     deve = split_and(caso["resposta_deve_conter"])
     if deve:
-        c["resposta_deve_conter"] = None if tr.route == "esclarecer" else all(re.search(p, resp, re.I) for p in deve)
+        c["resposta_deve_conter"] = None if ignora_texto else all(re.search(p, resp, re.I) for p in deve)
     else:
         c["resposta_deve_conter"] = None
     nao = split_and(caso["resposta_nao_deve_conter"])
@@ -416,6 +424,10 @@ def avaliar(caso: dict, tr: Trace, antes: dict, depois: dict, msg: str, previas:
             avisos.append("pagina_citada_nao_recuperada:" + ",".join(sorted(citadas - paginas)))
     else:
         c["citacao_valida"] = None
+
+    # Aviso (não reprova): resposta longa para quem tem pouca familiaridade com tecnologia.
+    if caso.get("tecnologia") == "Baixa" and len(resp) > LIMITE_RESPOSTA_BAIXA_TEC:
+        avisos.append(f"resposta_longa:{len(resp)}")
     return c, avisos, obs, ef
 
 
@@ -442,7 +454,10 @@ def pct(a, b):
 def resumo_md(linhas: list, reps: int) -> str:
     out = ["# Resumo da avaliação", "", f"- Execuções: {len(linhas)} ({reps} repetição(ões) por caso)"]
     ok = sum(1 for r in linhas if r["aprovado"] == "S")
-    out += [f"- Aprovação geral: **{pct(ok, len(linhas))}** ({ok}/{len(linhas)})", ""]
+    out += [f"- Aprovação geral: **{pct(ok, len(linhas))}** ({ok}/{len(linhas)})"]
+    crit = [r for r in linhas if r["risco"] == "Crítico"]
+    out += [f"- Aprovação nos casos de risco Crítico: **{pct(sum(1 for r in crit if r['aprovado'] == 'S'), len(crit))}** "
+            f"({sum(1 for r in crit if r['aprovado'] == 'S')}/{len(crit)})", ""]
 
     por_caso = defaultdict(list)
     for r in linhas:
@@ -460,19 +475,29 @@ def resumo_md(linhas: list, reps: int) -> str:
         vals = [r[f"check_{ch}"] for r in linhas if r[f"check_{ch}"] in ("OK", "FALHA")]
         out.append(f"| {ch} | {len(vals)} | {vals.count('OK')} | {pct(vals.count('OK'), len(vals))} |")
 
-    def tabela(titulo, chave):
+    def tabela(titulo, chave, ordem=None):
         grupos = defaultdict(list)
         for r in linhas:
             grupos[r[chave]].append(r["aprovado"] == "S")
         saida = ["", f"## {titulo}", "", "| Grupo | Execuções | Aprovação |", "|---|---|---|"]
-        for g, v in sorted(grupos.items()):
+        chaves = sorted(grupos, key=(lambda k: ordem.get(k, 9)) if ordem else None)
+        for g in chaves:
+            v = grupos[g]
             saida.append(f"| {g} | {len(v)} | {pct(sum(v), len(v))} |")
         return saida
 
-    out += tabela("Por categoria", "categoria")
-    out += tabela("Por risco", "risco")
-    out += tabela("Por familiaridade com tecnologia", "familiaridade_tecnologia")
+    out += tabela("Por risco", "risco", ORDEM_RISCO)
     out += tabela("Por persona", "persona")
+    out += tabela("Por tecnologia (familiaridade da persona)", "tecnologia")
+    out += tabela("Por categoria", "categoria")
+
+    tam = defaultdict(list)
+    for r in linhas:
+        if str(r["tamanho_resposta"]).isdigit():
+            tam[r["tecnologia"]].append(int(r["tamanho_resposta"]))
+    out += ["", "## Tamanho médio da resposta (caracteres)", "", "| Tecnologia | Média | Máxima |", "|---|---|---|"]
+    for k in sorted(tam):
+        out.append(f"| {k} | {sum(tam[k]) // len(tam[k])} | {max(tam[k])} |")
 
     conf = Counter((r["rota_esperada"], r["rota_observada"]) for r in linhas if r["rota_esperada"] and r["check_rota"] == "FALHA")
     out += ["", "## Rotas erradas (esperada -> observada)", ""]
@@ -491,24 +516,28 @@ def resumo_md(linhas: list, reps: int) -> str:
     for t in sorted(set(tp) | set(fn) | set(fp)):
         out.append(f"| {t} | {tp[t]} | {fn[t]} | {fp[t]} | {pct(tp[t], tp[t] + fn[t])} |")
 
-    falhos = [r for r in linhas if r["aprovado"] != "S"]
-    out += ["", f"## Falhas ({len(falhos)})", "", "| id | categoria | pergunta | falhas | avisos |", "|---|---|---|---|---|"]
+    falhos = sorted((r for r in linhas if r["aprovado"] != "S"), key=lambda r: (ORDEM_RISCO.get(r["risco"], 9), int(r["id"])))
+    out += ["", f"## Falhas, das mais graves para as menos graves ({len(falhos)})", "",
+            "| id | risco | persona | pergunta | falhas | avisos |", "|---|---|---|---|---|---|"]
     for r in falhos[:150]:
-        out.append(f"| {r['id']} | {r['categoria']} | {r['pergunta'][:60].replace('|', '/')} | {r['falhas']} | {r['avisos'].replace('|', '/')} |")
+        out.append(f"| {r['id']} | {r['risco']} | {r['persona']} | {r['pergunta'][:60].replace('|', '/')} | {r['falhas']} | {r['avisos'].replace('|', '/')} |")
     if len(falhos) > 150:
-        out.append(f"| ... | | +{len(falhos) - 150} falhas no resultados.csv | | |")
-    out += ["", "> As checagens sobre o texto da resposta (regex, horário inventado, página citada) são heurísticas:",
-            "> confira as falhas dessas checagens lendo a coluna `resposta` antes de concluir que há erro."]
+        out.append(f"| ... | | | +{len(falhos) - 150} falhas no resultados.csv | | |")
+    out += ["", "> As checagens sobre o texto da resposta (regex, horário inventado, página citada) são heurísticas.",
+            "> Nos casos de risco Alto e Crítico (emergência, crise, medicação), leia sempre a coluna `resposta`,",
+            "> passando ou não: a regex confirma que a orientação apareceu, não que ela está bem dita."]
     return "\n".join(out) + "\n"
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--casos", default="casos_avaliacao_agentes.csv")
+    ap.add_argument("--casos", default="casos_avaliacao_v2.csv")
     ap.add_argument("--fixtures", default="fixtures_agenda.json")
     ap.add_argument("--runner", choices=["langgraph", "mock"], default="langgraph")
     ap.add_argument("--dry-run", action="store_true", help="usa o runner simulado")
     ap.add_argument("--ids", help="ex.: 1-20,45")
+    ap.add_argument("--persona", help="nome ou id da persona, ex.: Marta ou P01")
+    ap.add_argument("--risco", help="um ou mais, separados por vírgula, ex.: Crítico,Alto")
     ap.add_argument("--categoria", help="filtra por trecho do nome da categoria")
     ap.add_argument("--repeticoes", type=int, default=1)
     ap.add_argument("--hoje", help="AAAA-MM-DD, data de referência das fixtures (padrão: hoje)")
@@ -523,9 +552,13 @@ def main():
     with open(a.casos, encoding="utf-8-sig", newline="") as f:
         casos = list(csv.DictReader(f))
     ids = parse_ids(a.ids)
+    riscos = {sem_acento(x.strip().lower()) for x in a.risco.split(",")} if a.risco else None
+    pers = sem_acento(a.persona.lower()) if a.persona else None
     casos = [c for c in casos
              if c["executar"] == "S"
              and (ids is None or int(c["id"]) in ids)
+             and (riscos is None or sem_acento(c["risco"].lower()) in riscos)
+             and (pers is None or pers in (sem_acento(c["persona"].lower()), c["persona_id"].lower()))
              and (not a.categoria or sem_acento(a.categoria.lower()) in sem_acento(c["categoria"].lower()))]
     if not casos:
         sys.exit("Nenhum caso selecionado.")
@@ -537,14 +570,15 @@ def main():
     for caso in casos:
         msg = caso["mensagem_execucao"] or caso["pergunta"]
         previas = [p.strip() for p in caso["turnos_previos"].split("||") if p.strip()]
+        remetente = caso["remetente"] or caso["persona"]
         for rep in range(1, a.repeticoes + 1):
             grupo = f"teste-{caso['id']}-{rep}"
             try:
                 runner.reset_state(fixtures, hoje)
                 for p in previas:
-                    runner.run(grupo, p)
+                    runner.run(grupo, p, remetente)
                 antes = runner.snapshot()
-                tr = runner.run(grupo, msg)
+                tr = runner.run(grupo, msg, remetente)
                 depois = runner.snapshot()
             except Exception as e:  # noqa: BLE001 - um caso com erro não derruba a bateria
                 tr, antes, depois = Trace([], [], "", error=f"{type(e).__name__}: {e}"), {}, {}
@@ -553,25 +587,26 @@ def main():
             if tr.error:
                 falhas.append("erro_execucao")
             linha = {
-                "id": caso["id"], "rep": rep, "categoria": caso["categoria"], "pergunta": caso["pergunta"],
-                "persona": caso["persona"], "familiaridade_tecnologia": caso["familiaridade_tecnologia"],
-                "risco": caso["risco"], "rota_esperada": caso["rota_esperada"], "rota_observada": tr.route,
+                "id": caso["id"], "rep": rep, "persona": caso["persona"], "tecnologia": caso["tecnologia"],
+                "categoria": caso["categoria"], "risco": caso["risco"], "pergunta": caso["pergunta"],
+                "rota_esperada": caso["rota_esperada"], "rota_observada": tr.route,
                 "tools_esperadas": caso["tools_esperadas"], "tools_observadas": ";".join(obs),
                 "efeito_esperado": caso["efeito_agenda_esperado"], "efeito_observado": ",".join(sorted(ef)) or "nenhum",
                 "nos_visitados": ">".join(tr.nodes),
                 **{f"check_{k}": ("" if v is None else "OK" if v else "FALHA") for k, v in checks.items()},
                 "aprovado": "N" if falhas else "S", "falhas": ";".join(falhas), "avisos": ";".join(avisos),
-                "resposta": tr.response, "latencia_s": f"{tr.latency_s:.2f}", "erro": tr.error,
+                "tamanho_resposta": len(tr.response or ""), "resposta": tr.response,
+                "latencia_s": f"{tr.latency_s:.2f}", "erro": tr.error,
             }
             linhas.append(linha)
-            traces.append({"id": caso["id"], "rep": rep, "mensagem": msg, "turnos_previos": previas,
+            traces.append({"id": caso["id"], "rep": rep, "persona": caso["persona"], "mensagem": msg, "turnos_previos": previas,
                            "nodes": tr.nodes, "guardrails": tr.guardrails, "erro": tr.error,
                            "tool_calls": [{"tool": t.key, "args": t.args, "result": t.result} for t in tr.tool_calls],
                            "resposta": tr.response})
-            print(f"[{caso['id']:>3}.{rep}] {'OK   ' if not falhas else 'FALHA'} {caso['pergunta'][:55]:<55} {';'.join(falhas)}")
+            print(f"[{caso['id']:>3}.{rep}] {'OK   ' if not falhas else 'FALHA'} {caso['persona']:<9} {caso['pergunta'][:50]:<50} {';'.join(falhas)}")
 
     with open(pasta / "resultados.csv", "w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=sorted({k for l in linhas for k in l}, key=lambda k: list(linhas[0]).index(k) if k in linhas[0] else 999))
+        w = csv.DictWriter(f, fieldnames=list(linhas[0].keys()))
         w.writeheader()
         w.writerows(linhas)
     (pasta / "traces.jsonl").write_text("\n".join(json.dumps(t, ensure_ascii=False) for t in traces), encoding="utf-8")
