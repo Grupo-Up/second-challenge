@@ -3,6 +3,7 @@
 import re
 import unicodedata
 
+from app.agents.especialista import aviso_de_urgencia
 from app.config.configuracoes import MAX_TENTATIVAS
 from app.config.modelo_llm import obter_llm
 from app.memory.historico import formatar
@@ -53,7 +54,9 @@ PROMPT_ROTEADOR = (
     "- especialista: a mensagem pergunta algo - duvida sobre o cuidado da "
     "pessoa idosa (saude, alimentacao, quedas, higiene, comportamento) ou "
     "sobre a agenda dela ('quando e a consulta?', 'quem vai levar?', 'o "
-    "que esta combinado?'), mesmo com compromisso em aberto.\n"
+    "que esta combinado?'), mesmo com compromisso em aberto. Relato de "
+    "sintoma, piora, queda ou mal-estar da pessoa idosa tambem e "
+    "especialista, mesmo sem pergunta ('ela ficou roxa', 'ta toda mole').\n"
     "- esclarecer: cumprimento, conversa solta, pedido de ajuda sobre o "
     "assistente, assunto fora do cuidado da pessoa idosa, ou mensagem "
     "ambigua demais para decidir.\n\n"
@@ -103,6 +106,10 @@ def rota_direta(mensagem, compromisso_em_aberto=False, pendente=False):
 
     if CUMPRIMENTO.fullmatch(texto):
         return "esclarecer"
+
+    # Sinal de urgencia: o Especialista abre a resposta com o aviso do SAMU
+    if aviso_de_urgencia(texto):
+        return "especialista"
 
     if "?" in texto:
         return None

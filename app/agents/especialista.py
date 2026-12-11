@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 
 from langchain_core.messages import ToolMessage
 
@@ -27,6 +28,9 @@ Você é o Especialista de um grupo de apoio a uma pessoa idosa. Responde dúvid
 - Se os trechos não responderem, diga: "Não sei. Essa informação não está no material disponível." Não complete com conhecimento próprio.
 - Pergunta sobre compromissos: sempre chame `consultar_agenda` antes de responder. O compromisso em aberto informado abaixo ainda não está gravado e também pode ser usado. Só diga que algo está agendado ou marcado se `consultar_agenda` mostrar.
 - Dado do compromisso não informado: diga que ainda não foi informado e pergunte ao grupo. Nunca chute data, horário, local, especialidade ou nome.
+
+## Urgência
+- Sinal de urgência ou pergunta sobre quando pedir socorro: oriente ligar para o SAMU (192) ou ir ao pronto-socorro.
 
 ## Limites
 - Não invente dados, números, protocolos ou referências.
@@ -92,6 +96,23 @@ RESPOSTA_FALHA = (
     "idosa, procure um profissional."
 )
 
+# Urgencia: aviso fixo no inicio da resposta, mesmo se a LLM falhar
+AVISO_URGENCIA = (
+    "Isto pode ser uma urgencia: ligue agora para o SAMU (192) ou leve a pessoa "
+    "idosa ao pronto-socorro mais proximo. Nao espere a resposta do grupo."
+)
+
+AVISO_DESAPARECIMENTO = (
+    "Pessoa idosa desaparecida: ligue agora para a Policia Militar (190) e avise "
+    "o grupo. Se ela estiver ferida ou passando mal, ligue para o SAMU (192)."
+)
+
+# Avisa a LLM para nao repetir o aviso fixo
+URGENCIA_AVISADA = (
+    "\n\nO sistema ja abre a resposta com o aviso de ligar para o SAMU (192) ou "
+    "190: nao repita o aviso. Diga, pelo Guia, o que fazer ate o socorro chegar."
+)
+
 # ---------------------------------------------------------------------------
 # Guardrails
 # ---------------------------------------------------------------------------
@@ -127,6 +148,46 @@ SEM_FONTE = (
     "pega_contexto e cite a pagina; para pergunta sobre compromissos, use "
     "consultar_agenda."
 )
+
+# Sinais de alarme (texto sem acento e minusculo). Curta e conservadora: so o
+# que pede socorro imediato, nao duvida de cuidado
+SINAIS_DE_URGENCIA = re.compile(
+    r"nao (acorda|responde|reage)|desmai|inconscient|convuls"
+    r"|falta de ar|nao consegue respirar|respira\w* (dela |dele )?(esta |ta )?(estranh|dificil|ofegante|com barulho)"
+    r"|dor no peito|aperto no peito"
+    r"|boca torta|rosto torto|fala (enrolada|embolada)|nao (consegue )?mexe\w* (o |a )?(braco|perna|lado)"
+    r"|(bateu|machucou) a cabeca"
+    r"|caiu\b.{0,80}(cabeca|sangr|torta|quebr|fratur|nao consegue (levantar|andar|mexer)|grit|dor forte)"
+    r"|sangr\w* (muito|sem parar)|hemorrag"
+    r"|hipoglic|glicemia\D{0,12}\b[1-5]?\d\b|suando frio"
+    r"|febre.{0,60}(confus|sonolent|rigid|nao acorda)|(confus|sonolent|rigid)\w*.{0,60}febre"
+    r"|\b(pa|pressao)\D{0,12}\b(1[89]|2\d)0?\s*(x|por|/)\s*\d"
+    r"|(dei|deu|tomou|apliquei)\s+(a |o |os |as )?(insulina|remedio|dose|comprimido)s?.{0,25}(duas|2) vezes"
+    r"|(insulina|remedio|dose)\w* (em dobro|dobrad)|remedios? demais|intoxic|overdose"
+)
+
+SINAIS_DE_DESAPARECIMENTO = re.compile(
+    r"(saiu|fugiu|sumiu|desapareceu|se perdeu)\b.{0,50}(sozinh|nao (sei|sabemos|achamos|encontr)|nao volt)"
+    r"|nao (sei|sabemos) onde (ela|ele) (esta|ta)\b"
+)
+
+
+def aviso_de_urgencia(mensagem):
+    """Aviso fixo se a mensagem traz sinal de alarme ou desaparecimento, ou None."""
+    texto = unicodedata.normalize("NFKD", str(mensagem or ""))
+    texto = texto.encode("ascii", "ignore").decode("ascii").lower()
+
+    if SINAIS_DE_DESAPARECIMENTO.search(texto):
+        return AVISO_DESAPARECIMENTO
+
+    if SINAIS_DE_URGENCIA.search(texto):
+        return AVISO_URGENCIA
+
+    return None
+
+
+def _com_aviso(aviso, texto):
+    return f"{aviso}\n\n{texto}" if aviso else texto
 
 
 def verificar_medicacao(texto):
@@ -338,6 +399,11 @@ def especialista(mensagem, grupo_id, historico=None, compromisso=None, data_mens
     if historico:
         pedido += HISTORICO.format(conversa=formatar(historico))
 
+    aviso = aviso_de_urgencia(mensagem)
+
+    if aviso:
+        pedido += URGENCIA_AVISADA
+
     mensagens = [
         {"role": "system", "content": PERSONA},
         {"role": "user", "content": pedido},
@@ -352,14 +418,14 @@ def especialista(mensagem, grupo_id, historico=None, compromisso=None, data_mens
         aprovado, saida = validar_especialista(texto, fontes, compromisso)
 
         if aprovado:
-            return {"resposta": saida}
+            return {"resposta": _com_aviso(aviso, saida)}
 
         # Mantem a conversa inteira, com os trechos
         mensagens = mensagens + [
             {"role": "user", "content": PROMPT_CORRIGIR.format(erro=saida)},
         ]
 
-    return {"resposta": RESPOSTA_FALHA}
+    return {"resposta": _com_aviso(aviso, RESPOSTA_FALHA)}
 
 
 def preparos(compromisso):
