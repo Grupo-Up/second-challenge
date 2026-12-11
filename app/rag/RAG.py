@@ -1,4 +1,10 @@
-"""Indice do Guia do Cuidador: PDF -> trechos -> embeddings locais -> busca."""
+"""Indice do Guia do Cuidador: PDF -> trechos -> embeddings locais -> busca.
+
+Com DATABASE_URL de Postgres, os trechos ficam na tabela trechos_guia (pgvector)
+e a busca e feita no banco. Sem ela, o indice fica em JSON em dados/.
+
+    python -m app.rag.RAG   # sobe os trechos sem subir a API
+"""
 
 import hashlib
 import re
@@ -12,10 +18,13 @@ from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.config.configuracoes import PASTA_DADOS, PDF_GUIA
+from app.database import banco
 
 # Multilingue e treinado para busca. A familia E5 espera os prefixos
 # "query: " (pergunta) e "passage: " (trecho).
 EMBED_MODEL = "intfloat/multilingual-e5-base"
+# Tamanho do vetor do EMBED_MODEL; trocou o modelo, confira
+DIMENSAO = 768
 
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 150
@@ -26,6 +35,19 @@ MIN_CHARS_TRECHO = 200
 # O PDF quebra palavras no fim da linha ("hi-\ngiene"); sem juntar, a busca
 # nao acha "higiene"
 HIFEN_DE_QUEBRA = re.compile(r"(\w)-[ \t]*\n[ \t]*(\w)")
+
+# assinatura: versao do indice (PDF + parametros); pagina comeca em 0, como no PyPDFLoader
+SCHEMA_TRECHOS = f"""
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE IF NOT EXISTS trechos_guia (
+    id BIGSERIAL PRIMARY KEY,
+    assinatura TEXT NOT NULL,
+    pagina INTEGER NOT NULL,
+    texto TEXT NOT NULL,
+    embedding vector({DIMENSAO}) NOT NULL
+)
+"""
 
 
 def carrega_pdf(caminho: Path = PDF_GUIA) -> list[Document]:
@@ -51,23 +73,30 @@ def divide_em_trechos(paginas: list[Document]) -> list[Document]:
     return [t for t in trechos if len(t.page_content.strip()) >= MIN_CHARS_TRECHO]
 
 
-def arquivo_do_indice(caminho: Path | None = None) -> Path:
-    """JSON do indice salvo. Mudou o PDF, o modelo ou os trechos: muda o nome e o indice e refeito."""
-    caminho = caminho or PDF_GUIA
+@lru_cache(maxsize=4)
+def assinatura_do_indice(caminho: Path = PDF_GUIA) -> str:
+    """Mudou o PDF, o modelo ou os trechos: muda a assinatura e o indice e refeito."""
     parametros = f"{EMBED_MODEL}|{CHUNK_SIZE}|{CHUNK_OVERLAP}|{MIN_CHARS_TRECHO}"
-    assinatura = hashlib.sha256(caminho.read_bytes() + parametros.encode()).hexdigest()[:12]
-    return PASTA_DADOS / f"indice_guia-{assinatura}.json"
+    return hashlib.sha256(caminho.read_bytes() + parametros.encode()).hexdigest()[:12]
+
+
+def arquivo_do_indice(caminho: Path | None = None) -> Path:
+    """JSON do indice salvo."""
+    return PASTA_DADOS / f"indice_guia-{assinatura_do_indice(caminho or PDF_GUIA)}.json"
 
 
 @lru_cache(maxsize=1)
-def get_vector_store() -> InMemoryVectorStore:
-    """Carrega o índice salvo em disco ou monta e salva na primeira vez."""
-    embeddings = HuggingFaceEmbeddings(
+def _embeddings() -> HuggingFaceEmbeddings:
+    return HuggingFaceEmbeddings(
         model_name=EMBED_MODEL,
         encode_kwargs={"prompt": "passage: ", "normalize_embeddings": True},
         query_encode_kwargs={"prompt": "query: ", "normalize_embeddings": True},
     )
 
+
+@lru_cache(maxsize=1)
+def get_vector_store() -> InMemoryVectorStore:
+    """Carrega o índice salvo em disco ou monta e salva na primeira vez."""
     if not PDF_GUIA.exists():
         raise FileNotFoundError(f"PDF não encontrado em: {PDF_GUIA}")
 
@@ -75,11 +104,11 @@ def get_vector_store() -> InMemoryVectorStore:
 
     if arquivo.exists():
         print(f"[RAG] índice carregado de {arquivo.name}.")
-        return InMemoryVectorStore.load(str(arquivo), embeddings)
+        return InMemoryVectorStore.load(str(arquivo), _embeddings())
 
     paginas = carrega_pdf()
     trechos = divide_em_trechos(paginas)
-    indice = InMemoryVectorStore.from_documents(trechos, embeddings)
+    indice = InMemoryVectorStore.from_documents(trechos, _embeddings())
 
     arquivo.parent.mkdir(parents=True, exist_ok=True)
     indice.dump(str(arquivo))
@@ -88,6 +117,75 @@ def get_vector_store() -> InMemoryVectorStore:
     return indice
 
 
+def _vetor(valores) -> str:
+    """O pgvector recebe o vetor como texto: '[x,y,...]'."""
+    return "[" + ",".join(map(str, valores)) + "]"
+
+
+def subir_para_postgres() -> None:
+    """Grava os trechos do indice local em trechos_guia. Versao atual ja no banco: nao faz nada."""
+    assinatura = assinatura_do_indice()
+
+    with banco.conectar() as conexao:
+        for comando in filter(None, (c.strip() for c in SCHEMA_TRECHOS.split(";"))):
+            conexao.execute(comando)
+
+        ja_subiu = conexao.execute(
+            "SELECT 1 FROM trechos_guia WHERE assinatura = %s LIMIT 1", (assinatura,)
+        ).fetchone()
+
+    if ja_subiu:
+        print(f"[RAG] trechos do índice {assinatura} já estão no banco.")
+        return
+
+    # Fora da conexao: montar o indice do zero leva minutos
+    linhas = [
+        (assinatura, trecho["metadata"].get("page", 0), trecho["text"], _vetor(trecho["vector"]))
+        for trecho in get_vector_store().store.values()
+    ]
+
+    with banco.conectar() as conexao:
+        # Versao antiga sai na mesma transacao: a busca nunca ve duas
+        conexao.execute("DELETE FROM trechos_guia WHERE assinatura <> %s", (assinatura,))
+        with conexao.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO trechos_guia (assinatura, pagina, texto, embedding)"
+                " VALUES (%s, %s, %s, %s::vector)",
+                linhas,
+            )
+
+    print(f"[RAG] {len(linhas)} trechos gravados no banco (índice {assinatura}).")
+
+
+@lru_cache(maxsize=1)
+def preparar() -> None:
+    """Deixa a busca pronta. Postgres: sobe os trechos que faltarem; senao, carrega o JSON."""
+    if banco.usa_postgres():
+        subir_para_postgres()
+        _embeddings()
+    else:
+        get_vector_store()
+
+
 def buscar(pergunta: str, k: int = TOP_K) -> list[Document]:
     """Os k trechos do Guia mais proximos da pergunta."""
-    return get_vector_store().similarity_search(pergunta, k=k)
+    preparar()
+
+    if not banco.usa_postgres():
+        return get_vector_store().similarity_search(pergunta, k=k)
+
+    # So o vetor da pergunta vai ao banco; o texto fica na maquina
+    vetor = _vetor(_embeddings().embed_query(pergunta))
+
+    with banco.conectar() as conexao:
+        linhas = conexao.execute(
+            "SELECT texto, pagina FROM trechos_guia WHERE assinatura = %s"
+            " ORDER BY embedding <=> %s::vector LIMIT %s",
+            (assinatura_do_indice(), vetor, k),
+        ).fetchall()
+
+    return [Document(page_content=texto, metadata={"page": pagina}) for texto, pagina in linhas]
+
+
+if __name__ == "__main__":
+    preparar()
