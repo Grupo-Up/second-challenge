@@ -61,6 +61,11 @@ OAUTH_REDIRECT_URI=https://seu-tunel.ngrok-free.app/oauth2callback
 # Assina o link de autorizacao. Gere com:
 # python -c "import secrets; print(secrets.token_urlsafe(32))"
 OAUTH_SEGREDO=uma_chave_aleatoria
+# Chave que o bot envia para a API (Authorization: Bearer). Sem ela o
+# /agente recusa tudo. Gere com o mesmo comando acima.
+API_KEY=outra_chave_aleatoria
+# Opcional, em dev: liga /docs, /redoc e /openapi.json
+# EXPOR_DOCS=1
 # Opcional, em dev: sobe sem montar o indice do Guia (montado na primeira busca)
 # PULAR_GUIA=1
 ```
@@ -107,6 +112,7 @@ Na primeira execução, leia o QR code com o WhatsApp do celular (Aparelhos cone
 
 ```bash
 curl -s localhost:8000/agente -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $API_KEY" \
   -d '{"mensagem": "a vo tem consulta no cardiologista quinta as 15h", "grupo": "teste-1", "autor": "Responsavel A"}'
 ```
 

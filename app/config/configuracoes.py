@@ -32,6 +32,12 @@ RETER_HISTORICO = os.environ.get("RETER_HISTORICO") == "1"
 # 1 = loga compromisso e resposta; desligado por padrao (dado de saude)
 DEBUG_AGENTES = os.environ.get("DEBUG_AGENTES") == "1"
 
+# --- acesso a API ---
+# Chave que o bot envia no Authorization: Bearer; vazia = /agente recusa tudo
+API_KEY = (os.environ.get("API_KEY") or "").strip()
+# 1 = liga /docs, /redoc e /openapi.json; so para desenvolvimento
+EXPOR_DOCS = os.environ.get("EXPOR_DOCS") == "1"
+
 # --- Google Calendar ---
 SCOPES = ["https://www.googleapis.com/auth/calendar.events"]
 FUSO = "America/Sao_Paulo"

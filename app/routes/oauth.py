@@ -21,6 +21,7 @@ coloque la a URL HTTPS do tunel + `/oauth2callback` e cadastre-a no
 Google Cloud Console.
 """
 
+import html
 import os
 
 from fastapi import APIRouter, HTTPException
@@ -83,12 +84,18 @@ LINK_INVALIDO = (
     "vez que um compromisso seu for registrado."
 )
 
+JA_CONECTADA = "Agenda ja conectada. Pode fechar esta pagina."
+
 
 def _cuidador_do_convite(convite: str) -> int:
     cuidador_id = calendario.ler_convite(convite)
 
     if cuidador_id is None or cuidadores.buscar(cuidador_id) is None:
         raise HTTPException(status_code=400, detail=LINK_INVALIDO)
+
+    # Uso unico: com a agenda conectada, o mesmo link nao vale de novo
+    if tokens.carregar(cuidador_id) is not None:
+        raise HTTPException(status_code=400, detail=JA_CONECTADA)
 
     return cuidador_id
 
@@ -117,7 +124,7 @@ def oauth2callback(code: str = "", state: str = "", error: str = ""):
     """Recebe o retorno do Google e grava o token do cuidador."""
     if error:
         return HTMLResponse(
-            f"<h3>Autorizacao negada: {error}</h3>", status_code=400
+            f"<h3>Autorizacao negada: {html.escape(error)}</h3>", status_code=400
         )
 
     if not code:

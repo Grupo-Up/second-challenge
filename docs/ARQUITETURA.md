@@ -39,7 +39,7 @@ WhatsApp ──► bot.js ──POST /agente──► routes/agente.py ──►
 ## 2. O caminho de uma mensagem
 
 1. Alguém escreve no grupo `!cuidador <mensagem>`. Mensagem sem `!cuidador` não chega à API.
-2. O `bot.js` tira o prefixo e envia `{mensagem, data_mensagem, grupo, autor, autor_id}` para `POST /agente` (`autor_id` é o id do participante no WhatsApp, de preferência o LID). `!cuidador` sem texto é respondido pelo próprio bot, com exemplos de uso.
+2. O `bot.js` tira o prefixo e envia `{mensagem, data_mensagem, grupo, autor, autor_id}` para `POST /agente`, com a `API_KEY` no header `Authorization: Bearer` (`autor_id` é o id do participante no WhatsApp, de preferência o LID). Sem a chave certa a API responde 401 e nada é processado. `!cuidador` sem texto é respondido pelo próprio bot, com exemplos de uso.
 3. `processar()` (`app/graph/grafo.py`) roda o grafo com `thread_id` = JID do grupo. O checkpointer devolve o estado daquele grupo: compromissos em aberto (um por cuidador) e histórico.
 4. O **Roteador** escolhe a rota. O agente escolhido responde.
 5. Se o Secretário **criou** um compromisso, o grafo passa uma vez pelo **preparos**.
@@ -193,7 +193,7 @@ Busca os 4 trechos mais próximos no Guia do Cuidador e devolve cada um com `[P�
 
 ### 6.1 Google Calendar — `app/integrations/calendario.py`
 
-Cada cuidador autoriza a própria agenda (OAuth Web, `routes/oauth.py`, link `/autorizar?convite=<convite assinado>`, válido por 7 dias); o token fica ligado ao `cuidador_id`. Criar, alterar e cancelar compromisso refletem no Google; conflito de horário é checado antes de criar ou mudar horário. Sem token, o banco é atualizado e o retorno da tool traz `AVISO: Google Calendar NAO foi atualizado` com o link de autorização. **O link chega ao grupo por código, não pela LLM:** a tool guarda o link no estado da mensagem (`link_autorizacao`) e o Secretário o acrescenta no fim da resposta (`AVISO_LINK`), sem duplicar se a LLM já o tiver escrito, inclusive na resposta de falha. Detalhes em [`GOOGLE-CALENDAR.md`](GOOGLE-CALENDAR.md).
+Cada cuidador autoriza a própria agenda (OAuth Web, `routes/oauth.py`, link `/autorizar?convite=<convite assinado>`, válido por 7 dias e só enquanto o cuidador não tem token); o token fica ligado ao `cuidador_id`. Token revogado no Google é apagado e o cuidador volta a receber o link. Criar, alterar e cancelar compromisso refletem no Google; conflito de horário é checado antes de criar ou mudar horário. Sem token, o banco é atualizado e o retorno da tool traz `AVISO: Google Calendar NAO foi atualizado` com o link de autorização. **O link chega ao grupo por código, não pela LLM:** a tool guarda o link no estado da mensagem (`link_autorizacao`) e o Secretário o acrescenta no fim da resposta (`AVISO_LINK`), sem duplicar se a LLM já o tiver escrito, inclusive na resposta de falha. Detalhes em [`GOOGLE-CALENDAR.md`](GOOGLE-CALENDAR.md).
 
 ### 6.2 Banco — `app/database/`
 
@@ -220,7 +220,20 @@ Guia do Cuidador (PDF, 250 páginas, em `arquivos/`) → trechos de 1000 caracte
 
 ### 6.4 WhatsApp — `whatsapp-bot/bot.js`
 
-Bot em Node com Baileys. Comando único `!cuidador`. Ao conectar, busca a versão atual do WhatsApp Web (`fetchLatestWaWebVersion`): a versão fixa do Baileys fica velha e o servidor recusa a conexão (405).
+Bot em Node com Baileys. Comando único `!cuidador`. Ao conectar, busca a versão atual do WhatsApp Web (`fetchLatestWaWebVersion`): a versão fixa do Baileys fica velha e o servidor recusa a conexão (405). Lê o `.env` da raiz (o mesmo da API) para pegar a `API_KEY` que envia ao `/agente`.
+
+### 6.5 Acesso às rotas — `app/routes/`
+
+O OAuth exige URL pública (ngrok em dev), e o túnel expõe a API inteira. Por isso nenhuma rota que lê ou grava dado responde sem credencial:
+
+| Rota | Quem chama | Proteção |
+| --- | --- | --- |
+| `POST /agente` | bot | `Authorization: Bearer <API_KEY>`, conferida em `exigir_chave`. Chave errada ou ausente: 401. `API_KEY` vazia no `.env`: 503, a rota nunca fica aberta. |
+| `GET /autorizar`, `GET /oauth2callback` | navegador do cuidador e Google | convite assinado com `OAUTH_SEGREDO`, de uso único (ver [`GOOGLE-CALENDAR.md`](GOOGLE-CALENDAR.md)). Header não serve aqui: quem chama é um navegador. |
+| `/docs`, `/redoc`, `/openapi.json` | — | desligadas; `EXPOR_DOCS=1` religa, só em dev |
+| `GET /saude` | qualquer um | aberta: só devolve `{"status":"ok"}` |
+
+A `API_KEY` é uma chave única, compartilhada entre o bot e a API. Trocar a chave exige reiniciar os dois.
 
 ---
 
@@ -243,8 +256,8 @@ Bot em Node com Baileys. Comando único `!cuidador`. Ao conectar, busca a versã
 app/
 ├── main.py              # FastAPI; monta o índice do Guia ao subir
 ├── routes/              # ENTRADA: todos os endpoints HTTP
-│   ├── agente.py        #   POST /agente, GET /saude
-│   └── oauth.py         #   /autorizar, /oauth2callback
+│   ├── agente.py        #   POST /agente (exige API_KEY), GET /saude
+│   └── oauth.py         #   /autorizar, /oauth2callback (convite assinado)
 ├── agents/              # os 3 agentes
 │   ├── roteador.py
 │   ├── secretario.py
@@ -292,7 +305,7 @@ Todos os comandos **da raiz do projeto**. No PowerShell troque `/` por `\` (no B
 ./.venv/Scripts/python.exe -m uvicorn app.main:app --reload --port 8000
 ```
 
-Espere o índice do Guia (`[RAG] índice carregado`, ou `[RAG] ... trechos indexados` na primeira vez) e confirme com `curl http://localhost:8000/saude`. Para ver o conteúdo no log (só com dados fictícios): `DEBUG_AGENTES=1` antes do comando.
+Espere o índice do Guia (`[RAG] índice carregado`, ou `[RAG] ... trechos indexados` na primeira vez) e confirme com `curl http://localhost:8000/saude`. Para ver o conteúdo no log (só com dados fictícios): `DEBUG_AGENTES=1` antes do comando. O `.env` precisa da `API_KEY` (§6.5); para abrir o `/docs` em dev, `EXPOR_DOCS=1`.
 
 **Bot:**
 
@@ -306,6 +319,7 @@ Na primeira vez, leia o QR code com o WhatsApp do celular (Aparelhos conectados)
 
 ```bash
 curl -s localhost:8000/agente -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $API_KEY" \
   -d '{"mensagem": "a vo tem consulta no cardiologista quinta as 15h", "grupo": "teste-1", "autor": "Responsavel A"}'
 ```
 
@@ -341,6 +355,7 @@ Rode com `DEBUG_BOT=1 node bot.js`: o terminal mostra cada evento recebido (só 
 | Nenhum `[debug] upsert` ao mandar mensagem | o WhatsApp não entrega ao aparelho do bot | parear de novo: desconectar o aparelho no celular, apagar `whatsapp-bot/auth/`, ler o QR |
 | `upsert` com `tem texto: false` | mensagem não descriptografada | parear de novo (mesmo passo acima) |
 | Sua própria mensagem chega como `type: append` | nesta versão do WhatsApp, o que o seu número envia pelo celular não chega como `notify` | testar com **outra pessoa** do grupo; o modo `RESPONDER_PROPRIAS=1` não cobre esse caso |
+| Grupo recebe "Nao consegui analisar a mensagem agora" e o terminal do bot mostra `API respondeu 401` ou `503` | `API_KEY` diferente entre bot e API (401) ou ausente no `.env` (503) | conferir a `API_KEY` no `.env` da raiz e reiniciar a API e o bot |
 | Erro `processing offline notification` logo ao conectar | o Baileys falha ao ler eventos de grupo acumulados | inofensivo: o bot segue funcionando |
 
 O bot só processa mensagens de **grupo** (`@g.us`) que comecem com `!cuidador`. Outros comandos com `!` são ignorados.
@@ -352,7 +367,8 @@ O bot só processa mensagens de **grupo** (`@g.us`) que comecem com `!cuidador`.
 - **Mais de um compromisso em aberto do mesmo cuidador.** Cada cuidador tem um; se ele anuncia outro antes de gravar o primeiro, "não, é outro exame" fica com o novo e descarta o antigo, que nunca foi gravado.
 - **Expurgo do histórico abandonado.** O compromisso esquecido sai de `abertos` em 2 horas, mas o histórico de um grupo que nunca grava fica guardado; o `SqliteSaver` não lista threads por data.
 - **Apagar os próprios dados pelo grupo.** Hoje só à mão, no banco.
-- **Link de autorização vai no grupo.** O convite é assinado com `OAUTH_SEGREDO` (não dá para trocar o cuidador na URL), mas é enviado no grupo: outro membro que clicar antes autoriza a própria agenda no lugar do cuidador. Enviar no privado resolve.
+- **Link de autorização vai no grupo.** O convite é assinado com `OAUTH_SEGREDO` (não dá para trocar o cuidador na URL), mas é enviado no grupo: outro membro que clicar antes autoriza a própria agenda no lugar do cuidador. Enviar no privado resolve. O uso único (§6.5) só fecha o link depois que alguém conecta.
+- **Chave por usuário.** A `API_KEY` é uma só, do bot. Não há login nem permissão por pessoa na API.
 - **LID × telefone.** Se o WhatsApp mandar o mesmo participante ora por LID, ora por telefone, ele vira dois cuidadores. O bot prefere sempre o LID.
 - **Tempo de transporte** (C4: Secretário): sem API de mapas, a LLM teria que chutar.
 - **Rede neural no fluxo de mensagens.** O LSTM de detecção de queda (`app/rede-neural/`) não está ligado ao grafo nem ao diagrama C4.
@@ -392,3 +408,4 @@ Decisões pendentes estão em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md) §1
 1. **CrewAI 1.15.28** — dois agentes em sequência, guardrails como parâmetro de framework.
 2. **LangGraph 1.2.20** (10/11/2026) — três agentes (Intérprete, Coordenador, Guia) escolhidos por comandos (`!agenda`, `!compromisso`, `!andamento`, `!duvida`); cada etapa de cada agente era um nó do grafo.
 3. **Refatoração para o C4** (30/11/2026) — comando único `!cuidador`, Roteador por LLM, Secretário (Intérprete + Coordenador) e Especialista (Guia + perguntas sobre a agenda); um nó por agente; pastas por responsabilidade; Google Calendar com edição e cancelamento; preparos depois de gravar. Passo a passo em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md).
+4. **Autenticação das rotas** (11/12/2026) — `API_KEY` por Bearer no `/agente`, documentação automática desligada, convite OAuth de uso único e token revogado tratado como ausente (§6.5).

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -89,7 +90,7 @@ def ler_convite(convite: str, agora: Optional[float] = None) -> Optional[int]:
 
 
 class TokenAusente(Exception):
-    """O cuidador nunca autorizou o Google Calendar."""
+    """O cuidador nao tem token valido do Google Calendar."""
 
     def __init__(self, cuidador_id):
         super().__init__(f"Cuidador sem token: {cuidador_id}")
@@ -105,7 +106,13 @@ def _credenciais(cuidador_id) -> Credentials:
 
     # Expirado com refresh_token: renova e regrava
     if not creds.valid and creds.expired and creds.refresh_token:
-        creds.refresh(Request())
+        try:
+            creds.refresh(Request())
+        except RefreshError as erro:
+            # Acesso revogado no Google: o token nao serve mais
+            tokens.apagar(cuidador_id)
+            raise TokenAusente(cuidador_id) from erro
+
         tokens.salvar(cuidador_id, creds)
 
     return creds

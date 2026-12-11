@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from app.config.configuracoes import EXPOR_DOCS
 from app.rag import RAG
 from app.routes import agente, oauth
 
@@ -46,6 +47,10 @@ async def ciclo_de_vida(_app: FastAPI):
 app = FastAPI(
     title="Agentes de apoio aos cuidados de idosos",
     lifespan=ciclo_de_vida,
+    # A documentacao automatica mostra o mapa da API: so com EXPOR_DOCS=1
+    docs_url="/docs" if EXPOR_DOCS else None,
+    redoc_url="/redoc" if EXPOR_DOCS else None,
+    openapi_url="/openapi.json" if EXPOR_DOCS else None,
 )
 
 app.include_router(agente.router)
