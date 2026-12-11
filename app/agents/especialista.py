@@ -6,7 +6,7 @@ import unicodedata
 
 from langchain_core.messages import ToolMessage
 
-from app.agents.secretario import IDOSOS_DO_GRUPO, validar_resposta
+from app.agents.secretario import IDOSOS_DO_GRUPO, _tool_recusada, validar_resposta
 from app.config.configuracoes import MAX_CHAMADAS, MAX_TENTATIVAS
 from app.config.modelo_llm import obter_llm
 from app.database import idosos
@@ -91,6 +91,11 @@ PAGINA_FORA_DOS_TRECHOS = (
 )
 
 # Assume a falha em vez de arriscar orientacao de saude sem fonte
+SEM_MAIS_BUSCAS = (
+    "Nao ha mais ferramentas disponiveis. Responda agora so com texto, usando "
+    "o que ja foi buscado; se nao bastar, diga que nao sabe."
+)
+
 RESPOSTA_FALHA = (
     "Nao foi possivel responder agora. Para duvidas sobre a saude da pessoa "
     "idosa, procure um profissional."
@@ -375,6 +380,8 @@ def _conversar(mensagens, fontes, ferramentas):
     # Voltas esgotadas e a LLM ainda pede tool: pede so o texto. Sem isso a
     # conversa guardada termina numa chamada sem retorno e a API recusa.
     if getattr(resposta, "tool_calls", None):
+        # Sem o aviso, o modelo tenta outra tool mesmo sem tool e o Groq recusa
+        mensagens.append({"role": "user", "content": SEM_MAIS_BUSCAS})
         resposta = obter_llm().invoke(mensagens)
 
     mensagens.append(resposta)
@@ -412,8 +419,15 @@ def especialista(mensagem, grupo_id, historico=None, compromisso=None, data_mens
     # Uma vez so: a correcao ve os trechos ja buscados e pode responder sem buscar de novo
     fontes = {"guia": False, "agenda": False, "encontrou": False}
 
-    for _ in range(MAX_TENTATIVAS):
-        texto, mensagens = _conversar(mensagens, fontes, ferramentas)
+    for tentativa in range(1, MAX_TENTATIVAS + 1):
+        try:
+            texto, mensagens = _conversar(mensagens, fontes, ferramentas)
+        except Exception as erro:
+            if not _tool_recusada(erro):
+                raise
+            # Chamada de tool malformada vira nova tentativa, como resposta reprovada
+            print("especialista: chamada de tool recusada na tentativa", tentativa, flush=True)
+            continue
 
         aprovado, saida = validar_especialista(texto, fontes, compromisso)
 

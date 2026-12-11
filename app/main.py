@@ -36,7 +36,7 @@ async def ciclo_de_vida(_app: FastAPI):
         print("Guia do Cuidador: indice adiado (PULAR_GUIA=1)", flush=True)
     else:
         try:
-            RAG.get_vector_store()
+            RAG.preparar()
         except Exception as erro:
             print("falha ao montar o Guia do Cuidador:", type(erro).__name__, flush=True)
 

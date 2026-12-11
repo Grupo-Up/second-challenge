@@ -65,6 +65,9 @@ function enfileirar(grupo, tarefa) {
   return true;
 }
 
+// Hora em que o processo ligou, em segundos. Nao muda ao reconectar.
+const INICIO = Math.floor(Date.now() / 1000);
+
 // Responde tambem as mensagens do proprio numero, para testar sozinho
 const RESPONDER_PROPRIAS = process.env.RESPONDER_PROPRIAS === '1';
 
@@ -187,9 +190,13 @@ async function iniciarBot() {
       }
     }
 
-    if (type !== 'notify') return;
+    if (type !== 'notify' && type !== 'append') return;
 
     for (const msg of messages) {
+      // Logo depois de ligar, ate mensagem nova chega como 'append'. Anterior
+      // ao bot ligar e historico: nao atende, para nao repetir comando antigo
+      if (type === 'append' && Number(msg.messageTimestamp) < INICIO) continue;
+
       // Ignora mensagens enviadas pelo próprio bot
       if (msg.key.fromMe && !RESPONDER_PROPRIAS) continue;
 
