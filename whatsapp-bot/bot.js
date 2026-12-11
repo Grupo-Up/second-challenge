@@ -1,5 +1,6 @@
 import makeWASocket, {
   DisconnectReason,
+  fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 
@@ -10,33 +11,19 @@ const API_AGENTE = process.env.API_AGENTE ?? 'http://localhost:8000/agente';
 
 // Quanto esperar pela API antes de desistir. Sem isso o bot espera para
 // sempre, e o grupo fica preso no "ainda estou analisando".
-const TIMEOUT_API = 90_000;
+const TIMEOUT_API = 600_000;
 
-// Comandos que acionam os agentes. A chave vai para a API e decide por
-// onde a mensagem entra no grafo.
-const COMANDOS = {
-  '!agenda': 'agenda',
-  '!compromisso': 'compromisso',
-  '!andamento': 'andamento',
-  '!duvida': 'duvida',
-};
+// Unico comando: a API decide qual agente atende
+const COMANDO = '!cuidador';
 
-// Comandos que o proprio bot responde, sem chamar a API
-const AJUDA =
-  'Comandos deste assistente:\n\n' +
-  '!agenda <informacao> - informa uma consulta, exame ou retorno, ' +
-  'o horario, o local ou quem vai acompanhar.\n' +
-  'Exemplo: !agenda a vo Helena tem consulta no cardiologista quinta as 15h\n\n' +
-  '!compromisso - mostra o que ja esta combinado e o que ainda falta.\n\n' +
-  '!andamento <pergunta> - pergunta sobre o compromisso em aberto.\n' +
-  'Exemplo: !andamento quem vai levar a vo?\n\n' +
-  '!duvida <pergunta> - pergunta sobre o cuidado da pessoa idosa, ' +
-  'respondida a partir do Guia do Cuidador.\n' +
-  'Exemplo: !duvida como prevenir quedas em casa?\n\n' +
-  '!ajuda - mostra esta lista.\n\n' +
-  'Nada e gravado em agenda nesta etapa: o assistente apenas organiza ' +
-  'a informacao e confirma com o grupo.\n\n' +
-  'As respostas do !duvida vem do Guia do Cuidador e nao substituem a ' +
+// Resposta ao !cuidador sem texto, sem chamar a API
+const USO =
+  'Escreva a mensagem depois do !cuidador. Exemplos:\n\n' +
+  '!cuidador a vo tem consulta no cardiologista quinta as 15h\n' +
+  '!cuidador eu levo ela\n' +
+  '!cuidador quando e a consulta?\n' +
+  '!cuidador como prevenir quedas em casa?\n\n' +
+  'As respostas sobre cuidado vem do Guia do Cuidador e nao substituem a ' +
   'avaliacao de um profissional de saude.';
 
 // Tira acento para variantes acentuadas do comando valerem igual
@@ -52,15 +39,38 @@ function lerComando(conteudo) {
   return { comando, texto: resto.join(' ').trim() };
 }
 
-// Grupos com um pedido ainda em andamento
-const emAndamento = new Set();
+// Uma fila por grupo: mensagens do mesmo grupo sao atendidas na ordem de
+// chegada ("eu levo ela" depois da consulta); grupos diferentes, em paralelo
+const filas = new Map();
+
+// Pendentes por grupo; acima disso a mensagem nao entra na fila
+const LIMITE_FILA = 5;
+
+// Devolve false se a fila do grupo estiver cheia
+function enfileirar(grupo, tarefa) {
+  const fila = filas.get(grupo) ?? { pendentes: 0, ultima: Promise.resolve() };
+
+  if (fila.pendentes >= LIMITE_FILA) return false;
+
+  fila.pendentes++;
+  fila.ultima = fila.ultima
+    .then(tarefa)
+    .catch((erro) => console.error('Erro na fila do grupo:', erro))
+    .finally(() => {
+      fila.pendentes--;
+      if (fila.pendentes === 0) filas.delete(grupo);
+    });
+
+  filas.set(grupo, fila);
+  return true;
+}
 
 // Responde tambem as mensagens do proprio numero, para testar sozinho
 const RESPONDER_PROPRIAS = process.env.RESPONDER_PROPRIAS === '1';
 
 // Com DEBUG_BOT=1 registra o estado da conexao e os metadados de cada
 // evento recebido, antes dos descartes. So metadados: nenhum conteudo de
-// mensagem vai para o log (CLAUDE.md, secao 8).
+// mensagem vai para o log.
 const DEBUG_BOT = process.env.DEBUG_BOT === '1';
 
 // Algumas mensagens chegam embrulhadas (mensagens temporarias,
@@ -83,7 +93,7 @@ function extrairTexto(message) {
 // A data serve de referencia para "amanha", "quinta-feira" e afins.
 // O grupo vai junto: e ele que separa o compromisso de uma familia do de
 // outra, e o que liga "eu levo ela" a consulta combinada antes.
-async function consultarAgente(mensagem, dataMensagem, grupo, autor, comando) {
+async function consultarAgente(mensagem, dataMensagem, grupo, autor, autorId) {
   const resposta = await fetch(API_AGENTE, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -92,7 +102,7 @@ async function consultarAgente(mensagem, dataMensagem, grupo, autor, comando) {
       data_mensagem: dataMensagem,
       grupo,
       autor,
-      comando,
+      autor_id: autorId,
     }),
     signal: AbortSignal.timeout(TIMEOUT_API),
   });
@@ -109,9 +119,14 @@ async function iniciarBot() {
   // Salva a autenticação do WhatsApp
   const { state, saveCreds } = await useMultiFileAuthState('./auth');
 
+  // Versao atual do WhatsApp Web: a fixa do Baileys fica velha e o servidor
+  // recusa a conexao (405). Se a busca falhar, volta a versao padrao.
+  const { version } = await fetchLatestWaWebVersion();
+
   // Cria a conexão com o WhatsApp
   const bot = makeWASocket({
     auth: state,
+    version,
   });
 
   // Atualiza as credenciais
@@ -186,102 +201,82 @@ async function iniciarBot() {
       const conteudo = extrairTexto(msg.message).trim();
 
       // Conversa comum nao e processada, para nao mandar o grupo inteiro
-      // para a API (CLAUDE.md, secao 8)
+      // para a API
       if (!conteudo.startsWith('!')) continue;
 
       const { comando, texto: pedido } = lerComando(conteudo);
 
-      // Registra apenas o grupo e qual comando foi usado. Conteudo de
-      // mensagem nao vai para o log: pode conter dados de saude e outros
-      // dados pessoais (CLAUDE.md, secao 8).
+      // Outros comandos com ! sao ignorados
+      if (comando !== COMANDO) continue;
+
+      // Registra apenas o grupo e o comando. Conteudo de mensagem nao vai
+      // para o log: pode conter dados de saude e outros dados pessoais.
       console.log('ID do grupo:', grupo, '| comando:', comando);
 
-      // Comando de teste
-      if (comando === '!ping') {
+      // Sem texto: responde aqui mesmo, sem depender da API
+      if (!pedido) {
         try {
-          await bot.sendMessage(grupo, { text: 'Bot funcionando!' });
+          await bot.sendMessage(grupo, { text: USO });
         } catch (erro) {
           console.error('Erro ao responder:', erro);
         }
         continue;
       }
 
-      // A ajuda e respondida aqui mesmo: nao depende da API estar no ar,
-      // que e justamente quando a pessoa mais precisa dela
-      if (comando === '!ajuda' || !COMANDOS[comando]) {
-        try {
-          await bot.sendMessage(grupo, { text: AJUDA });
-        } catch (erro) {
-          console.error('Erro ao responder:', erro);
-        }
-        continue;
-      }
+      // Data em que a mensagem chegou, referencia para datas relativas
+      const dataMensagem = new Date(
+        (Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000)) * 1000,
+      )
+        .toLocaleDateString('sv-SE', { timeZone: 'America/Sao_Paulo' });
 
-      // !compromisso nao leva texto; os outros precisam
-      if (!pedido && comando !== '!compromisso') {
-        const SEM_TEXTO = {
-          '!andamento':
-            'Escreva a pergunta depois do comando. Exemplo: !andamento quem vai levar a vo?',
-          '!duvida':
-            'Escreva a pergunta depois do comando. Exemplo: !duvida como prevenir quedas em casa?',
-        };
+      // Nome de quem escreveu. E o que permite resolver "eu levo ela":
+      // sem ele, "eu" nao identifica ninguem e o responsavel fica nulo.
+      const autor = msg.pushName ?? null;
 
+      // Id de quem escreveu: identifica o cuidador mesmo se ele trocar o nome
+      const autorId = idDoAutor(msg);
+
+      // Nao espera a resposta: a proxima mensagem ja entra na fila
+      const entrou = enfileirar(grupo, () =>
+        atender(bot, grupo, pedido, dataMensagem, autor, autorId),
+      );
+
+      if (!entrou) {
         await bot.sendMessage(grupo, {
-          text:
-            SEM_TEXTO[comando] ??
-            'Escreva a informacao depois do comando. Exemplo: !agenda a vo Helena tem consulta no cardiologista quinta-feira as 15h.',
+          text: 'Muitas mensagens esperando resposta neste grupo. Aguarde as respostas e envie de novo.',
         });
-        continue;
-      }
-
-      // Evita varios pedidos simultaneos do mesmo grupo
-      if (emAndamento.has(grupo)) {
-        await bot.sendMessage(grupo, {
-          text: 'Ainda estou analisando a mensagem anterior. Aguarde um instante.',
-        });
-        continue;
-      }
-
-      emAndamento.add(grupo);
-
-      try {
-        // Os agentes levam alguns segundos, entao mostra "digitando"
-        await bot.sendPresenceUpdate('composing', grupo);
-
-        // Data em que a mensagem chegou, referencia para datas relativas
-        const dataMensagem = new Date(
-          (Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000)) * 1000,
-        )
-          .toLocaleDateString('sv-SE', { timeZone: 'America/Sao_Paulo' });
-
-        // Nome de quem escreveu. E o que permite resolver "eu levo ela":
-        // sem ele, "eu" nao identifica ninguem e o responsavel fica nulo.
-        const autor = msg.pushName ?? null;
-
-        const resposta = await consultarAgente(
-          pedido,
-          dataMensagem,
-          grupo,
-          autor,
-          COMANDOS[comando],
-        );
-
-        await bot.sendMessage(grupo, { text: resposta });
-      } catch (erro) {
-        console.error('Erro ao consultar o agente:', erro);
-
-        await bot.sendMessage(grupo, {
-          text:
-            erro.name === 'TimeoutError'
-              ? 'A analise demorou demais e foi cancelada. Tente de novo em instantes.'
-              : 'Nao consegui analisar a mensagem agora. Tente de novo em instantes.',
-        });
-      } finally {
-        emAndamento.delete(grupo);
-        await bot.sendPresenceUpdate('paused', grupo);
       }
     }
   });
+}
+
+// Id do participante no WhatsApp. Prefere o LID: nao muda e nao expoe o telefone.
+function idDoAutor(msg) {
+  const ids = [msg.key.participant, msg.key.participantAlt].filter(Boolean);
+  return ids.find((id) => id.endsWith('@lid')) ?? ids[0] ?? null;
+}
+
+// Chama a API e publica a resposta no grupo. Roda dentro da fila do grupo.
+async function atender(bot, grupo, pedido, dataMensagem, autor, autorId) {
+  try {
+    // Os agentes levam alguns segundos, entao mostra "digitando"
+    await bot.sendPresenceUpdate('composing', grupo);
+
+    const resposta = await consultarAgente(pedido, dataMensagem, grupo, autor, autorId);
+
+    await bot.sendMessage(grupo, { text: resposta });
+  } catch (erro) {
+    console.error('Erro ao consultar o agente:', erro);
+
+    await bot.sendMessage(grupo, {
+      text:
+        erro.name === 'TimeoutError'
+          ? 'A analise demorou demais e foi cancelada. Tente de novo em instantes.'
+          : 'Nao consegui analisar a mensagem agora. Tente de novo em instantes.',
+    });
+  } finally {
+    await bot.sendPresenceUpdate('paused', grupo);
+  }
 }
 
 iniciarBot().catch(console.error);

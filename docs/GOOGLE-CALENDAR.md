@@ -1,13 +1,53 @@
 # Integração com o Google Calendar
 
-**Descrição da integração:** quando a tool do agente 2 (`app/tools/agenda.py`) grava um compromisso, ela também chama `app/tools/calendario.py` para criar o evento no Google Calendar do responsável que aceitou acompanhar. Cada pessoa autoriza a própria agenda — não há conta de serviço escrevendo para todo mundo — e a resposta ao grupo só afirma que gravou quando o Calendar confirma.
+**Descrição da integração:** quando o Secretário grava, altera ou cancela um compromisso pela tool `agenda` (`app/tools/agenda.py`), a mudança também vai para o Google Calendar do responsável que aceitou acompanhar, por `app/integrations/calendario.py`. Cada pessoa autoriza a própria agenda — não há conta de serviço escrevendo para todo mundo — e a resposta ao grupo só afirma que gravou quando a operação é confirmada.
 
-A autorização usa **OAuth 2.0 Web** (não Desktop, porque o responsável clica no link pelo celular, sem navegador local). O endpoint `GET /autorizar?user=<nome>` em `app/routes/oauth.py` monta um `Flow` do `google_auth_oauthlib` com o `credentials_web.json` (OAuth client "Web application" do Google Cloud, fora do repo) e devolve **302** direto para a tela de consentimento, com `access_type=offline` (garante `refresh_token`), `prompt=consent` e `state=<nome>` para carregar a identidade de volta. O retorno cai em `GET /oauth2callback`, que troca o `code` por token e chama `tokens.salvar(state, creds)`. **PKCE fica desligado** (`autogenerate_code_verifier = False`) porque `/autorizar` e `/oauth2callback` são requests separados, cada um cria um `Flow` próprio, e o `code_verifier` do primeiro nunca chegaria ao segundo; o client Web se autentica no token endpoint com o `client_secret`.
+## Autorização
 
-O token vive em `tokens_calendar` no mesmo banco dos compromissos (SQLite por padrão, Postgres por `DATABASE_URL`). A chave primária é um **slug** do nome (`unicodedata` + regex em `tokens.slug`), então "Maysa", "Maysa Araujo" e "maysa  ARAUJO" caem no mesmo registro. Além do token, guardamos o **nome canônico** (o nome cru vindo da OAuth): quando a pessoa autoriza como "Maysa" mas o grupo tinha marcado compromissos para "Maysa Araujo", `tokens.salvar` padroniza os compromissos ativos de mesmo slug para o canônico. Token expirado com `refresh_token` presente é renovado silenciosamente em `calendario._credenciais` e regravado.
+A autorização usa **OAuth 2.0 Web** (não Desktop, porque o cuidador clica no link pelo celular, sem navegador local). O endpoint `GET /autorizar?convite=<convite>` em `app/routes/oauth.py` confere o convite e se o cuidador existe, monta um `Flow` do `google_auth_oauthlib` com o `credentials_web.json` (OAuth client "Web application" do Google Cloud, fora do repo) e devolve **302** direto para a tela de consentimento, com `access_type=offline` (garante `refresh_token`), `prompt=consent` e `state=<o mesmo convite>` para carregar a identidade de volta. O retorno cai em `GET /oauth2callback`, que confere o convite de novo, troca o `code` por token e chama `tokens.salvar(cuidador_id, creds)`.
 
-Na hora de criar, `calendario.criar_evento` chama `events.insert` no calendário `primary` do responsável, com duração padrão de 1h e fuso `America/Sao_Paulo`. O id devolvido pelo Google vai para a coluna `evento_calendar` do compromisso — serve para saber o que já foi espelhado e abre caminho para edição/apagamento futuro. Antes de gravar, `calendario.conflita` chama `events.list` numa janela de 1h a partir do horário combinado: com conflito, a tool **não grava** no banco nem no Calendar e devolve texto pedindo outro horário; sem conflito, segue o fluxo normal (INSERT + `criar_evento` + UPDATE do `evento_calendar`); sem token, a checagem levanta `TokenAusente`, a tool grava só no banco e manda o link `/autorizar`. Depois que a pessoa autoriza, `sincronizar_pendentes` (chamado pelo callback) busca os compromissos ativos com `evento_calendar IS NULL` do mesmo slug, cria no Calendar os sem conflito e cancela no banco os com conflito; a página "agenda conectada" mostra os totais.
+**O convite é assinado** (`gerar_convite`/`ler_convite` em `app/integrations/calendario.py`): leva o id do cuidador e a validade (7 dias), com assinatura HMAC-SHA256 feita com `OAUTH_SEGREDO` do `.env`. Não dá para adivinhar nem trocar o cuidador na URL; convite alterado, vencido ou assinado com outra chave volta **400**. Um convite novo sai sempre que um compromisso do cuidador é gravado sem token. Trocar `OAUTH_SEGREDO` invalida todos os links já enviados (os tokens já salvos continuam valendo). **PKCE fica desligado** (`autogenerate_code_verifier = False`) porque `/autorizar` e `/oauth2callback` são requests separados, cada um cria um `Flow` próprio, e o `code_verifier` do primeiro nunca chegaria ao segundo; o client Web se autentica no token endpoint com o `client_secret`.
 
-Para rodar: `OAUTH_REDIRECT_URI` no `.env` (sem default, já que o Google exige HTTPS no `redirect_uri` — em dev usamos ngrok e cadastramos a mesma URL no OAuth client do Google Cloud) e `credentials_web.json` na raiz (bloqueado no `.gitignore`). O SQLite ficou em WAL com `busy_timeout = 30000` em `app/tools/banco.py` para evitar `database is locked` quando o callback escreve enquanto outro request está rodando.
+O token vive em `tokens_calendar` no mesmo banco dos compromissos (SQLite por padrão, Postgres por `DATABASE_URL`), pelo `app/database/tokens.py`. A chave é o **`cuidador_id`**: o cuidador é identificado pelo id do WhatsApp (LID), não pelo nome, então trocar o nome de exibição não perde o vínculo e duas pessoas com o mesmo nome não se confundem. Token expirado com `refresh_token` presente é renovado silenciosamente em `calendario._credenciais` e regravado. O escopo (`SCOPES`) fica em `app/config/configuracoes.py`.
 
-Fora do escopo por enquanto: editar/apagar o evento no Google quando o compromisso muda (o id já está salvo, falta chamar `events.update`/`events.delete`), lembretes próprios (usamos os do Calendar), mais de um calendário por responsável (sempre `primary`) e revogar token pelo app (a pessoa revoga em `myaccount.google.com/permissions`).
+## Criar
+
+`calendario.criar_evento` chama `events.insert` no calendário `primary` do responsável, com duração padrão de 1h e fuso `America/Sao_Paulo`. O id devolvido pelo Google vai para a coluna `evento_calendar` do compromisso.
+
+Antes de gravar, `calendario.conflita` chama `events.list` numa janela de 1h a partir do horário combinado:
+
+- **com conflito:** a tool **não grava** no banco nem no Calendar e devolve texto pedindo outro horário;
+- **sem conflito:** segue o fluxo normal (INSERT + `criar_evento` + gravação do `evento_calendar`);
+- **sem token:** a checagem levanta `TokenAusente`, a tool grava só no banco e devolve `AVISO: Google Calendar NAO foi atualizado` com o link `/autorizar`.
+
+Depois que a pessoa autoriza, `sincronizar_pendentes` (chamado pelo callback) busca os compromissos ativos com `evento_calendar IS NULL` em que esse cuidador é o responsável (`responsavel_id`), de qualquer grupo, cria no Calendar os sem conflito e cancela no banco os com conflito; a página "agenda conectada" mostra os totais.
+
+## Alterar
+
+`acao="alterar"` na tool:
+
+| Situação | O que acontece |
+| --- | --- |
+| Horário novo (ou responsável novo) já ocupado na agenda | **nada muda**, nem no banco nem no Google; a tool devolve "Nao foi alterado: ... ja tem outro compromisso" |
+| Mesmo responsável, evento já existe | `calendario.atualizar_evento` (`events.update`) com os dados novos |
+| Responsável trocou | o evento é apagado da agenda antiga e criado na nova |
+| Compromisso que nunca chegou ao Google | o evento é criado agora |
+| Só mudou local ou outro campo | atualiza o evento sem consultar conflito |
+
+Na checagem de conflito ao alterar, o próprio evento é ignorado (`conflita(..., ignorar_evento=...)`): senão, manter o horário e mudar só o local seria visto como conflito consigo mesmo.
+
+## Cancelar
+
+`acao="deletar"` marca o compromisso como `cancelado` no banco (a linha não é apagada) e chama `calendario.apagar_evento` (`events.delete`). Evento que já não existe no Google (404/410) conta como apagado.
+
+## Quando o Google falha
+
+Sem token, erro de rede ou da API: o banco é atualizado mesmo assim e o retorno da tool traz `AVISO: Google Calendar NAO foi atualizado` — com o link de autorização quando falta token, e "O evento continua no Google Calendar" num cancelamento. O prompt do Secretário manda repassar o aviso ao grupo, e o guardrail impede que a resposta afirme a atualização no Google.
+
+## Para rodar
+
+`OAUTH_REDIRECT_URI` no `.env` (sem default, já que o Google exige HTTPS no `redirect_uri` — em dev usamos ngrok e cadastramos a mesma URL no OAuth client do Google Cloud) e `credentials_web.json` na raiz (bloqueado no `.gitignore`). O SQLite fica em WAL com `busy_timeout = 30000` em `app/database/banco.py` para evitar `database is locked` quando o callback escreve enquanto outro request está rodando.
+
+## Fora do escopo por enquanto
+
+Lembretes próprios (usamos os do Calendar), mais de um calendário por responsável (sempre `primary`), revogar token pelo app (a pessoa revoga em `myaccount.google.com/permissions`) e enviar o link no privado: hoje ele vai no grupo, então outro membro que clicar antes autoriza a própria agenda no lugar do cuidador.

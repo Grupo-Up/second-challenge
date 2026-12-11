@@ -1,200 +1,202 @@
+"""O grafo: o Roteador escolhe o agente e todo caminho termina em `limpar`.
 
-"""O grafo que faz os dois agentes colaborarem.
-
-    __start__ -> interpretar -> validar_extracao
-                     ^                 |
-                     |  erro           | classificacao
-                     +-----------------+
-                                       |
-          cuidado -> coordenar -> validar_resposta -> __end__
-                         ^                 |
-                         |  erro           |
-                         +-----------------+
-          conversa / fora_do_escopo -> resposta_fixa -> __end__
-
-O roteamento fica depois da extracao, nao antes: e o agente 1 que produz o
-campo `classificacao`, e so com ele da para saber se vale chamar o agente 2.
-
-Gravar o compromisso na agenda e uma etapa seguinte, ainda nao
-implementada. Por isso o agente 2 nao pode afirmar que agendou nada.
+    roteador -> secretario   -> (preparos, se gravou um compromisso novo) -> limpar
+             -> especialista -> limpar
+             -> esclarecer   -> limpar
 """
 
-import os
-import sqlite3
-from pathlib import Path
+from functools import lru_cache
 
-from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
-from app.compromisso import hoje
-from app.graph import nos
-from app.graph.estado import RETER_HISTORICO, EstadoGrupo
+from app.agents.especialista import especialista, preparos
+from app.agents.roteador import roteador
+from app.agents.secretario import secretario
+from app.config.configuracoes import RETER_HISTORICO
+from app.database import grupos
+from app.graph.estado import EstadoGrupo
+from app.memory.conversas import apagar_thread, obter_memoria
+from app.memory.historico import acrescentar
+from app.schemas.compromisso import hoje
+from app.tools.agenda import chave_do_autor, vaga_pendente, vigentes, visiveis
+
+# Mensagem que nenhum agente atende: diz o que o assistente faz, sem LLM
+RESPOSTA_ESCLARECER = (
+    "Este assistente organiza os compromissos de cuidado da pessoa idosa e "
+    "responde duvidas sobre o cuidado e a agenda dela. Exemplos:\n"
+    "!cuidador a vo tem consulta no cardiologista quinta as 15h\n"
+    "!cuidador eu levo ela\n"
+    "!cuidador quando e a consulta?\n"
+    "!cuidador como prevenir quedas em casa?"
+)
+
+
+def _vistos(estado: EstadoGrupo) -> list[dict]:
+    """Compromissos em aberto que a mensagem de quem escreveu pode completar."""
+    return visiveis(estado.get("abertos") or {}, chave_do_autor(estado))
+
+
+def no_roteador(estado: EstadoGrupo) -> dict:
+    """Passa ao Roteador so a mensagem, as ultimas falas e dois sinais."""
+    aberto = bool(_vistos(estado))
+    pendente = vaga_pendente(estado.get("abertos") or {}, chave_do_autor(estado))
+
+    decisao = roteador(
+        mensagem=estado.get("mensagem") or "",
+        historico=estado.get("historico"),
+        compromisso_em_aberto=aberto,
+        pendente=bool(pendente),
+    )
+
+    # Compromisso esperando dado: o Secretario atende, mesmo que o Roteador nao reconheca a resposta
+    if aberto and decisao.get("rota") == "esclarecer":
+        return {"rota": "secretario"}
+
+    return decisao
+
+
+def no_secretario(estado: EstadoGrupo) -> dict:
+    """Passa ao Secretario so o que ele usa e devolve o que ele mudou."""
+    return secretario(
+        mensagem=estado.get("mensagem") or "",
+        grupo_id=estado["grupo_id"],
+        autor=estado.get("autor"),
+        autor_id=estado.get("autor_id"),
+        data_mensagem=estado.get("data_mensagem"),
+        historico=estado.get("historico"),
+        abertos=estado.get("abertos"),
+    )
+
+
+def no_especialista(estado: EstadoGrupo) -> dict:
+    """Passa ao Especialista a pergunta e o compromisso em aberto, se for um so."""
+    vistos = _vistos(estado)
+
+    return especialista(
+        mensagem=estado.get("mensagem") or "",
+        grupo_id=estado["grupo_id"],
+        historico=estado.get("historico"),
+        compromisso=vistos[0] if len(vistos) == 1 else None,
+        data_mensagem=estado.get("data_mensagem"),
+    )
+
+
+def no_preparos(estado: EstadoGrupo) -> dict:
+    """Acrescenta a resposta do Secretario o preparo que o Guia indicar, se houver."""
+    try:
+        texto = preparos(estado.get("recem_gravado"))
+    except Exception as erro:
+        # Sem preparo nao e falha: a confirmacao do compromisso segue igual
+        print("falha ao buscar preparos:", type(erro).__name__, flush=True)
+        texto = None
+
+    # So o resultado: o texto do preparo e conteudo de saude
+    print("preparos:", "acrescentado" if texto else "nenhum", flush=True)
+
+    if not texto:
+        return {}
+
+    return {"resposta": f"{estado.get('resposta')}\n\nSegundo o Guia do Cuidador: {texto}"}
+
+
+def esclarecer(_estado: EstadoGrupo) -> dict:
+    return {"resposta": RESPOSTA_ESCLARECER}
+
+
+def limpar(estado: EstadoGrupo) -> dict:
+    """Ultimo no: guarda a troca no historico, descarta o texto cru e os compromissos esquecidos."""
+    atualizacao = {
+        "historico": acrescentar(
+            estado.get("historico"),
+            estado.get("mensagem"),
+            estado.get("autor"),
+            estado.get("resposta"),
+        ),
+        "abertos": vigentes(estado.get("abertos"), estado.get("data_mensagem")),
+    }
+
+    if not RETER_HISTORICO:
+        atualizacao["mensagem"] = ""
+
+    return atualizacao
+
+
+def rumo_apos_roteador(estado: EstadoGrupo) -> str:
+    """A rota ja vem validada pelo Roteador; qualquer outra coisa vira `esclarecer`."""
+    rota = estado.get("rota")
+    return rota if rota in ("secretario", "especialista") else "esclarecer"
+
+
+def rumo_apos_secretario(estado: EstadoGrupo) -> str:
+    """Compromisso novo gravado: uma passagem pelo Especialista, sem volta."""
+    return "preparos" if estado.get("recem_gravado") else "limpar"
 
 
 def montar_grafo():
-    """Monta o grafo. Chamado uma vez, na importacao do modulo."""
+    """Monta o construtor do grafo, ainda sem compilar."""
     construtor = StateGraph(EstadoGrupo)
 
-    construtor.add_node("interpretar", nos.interpretar)
-    construtor.add_node("validar_extracao", nos.validar_extracao)
-    construtor.add_node("fundir", nos.fundir)
-    construtor.add_node("perguntar_conflito", nos.perguntar_conflito)
-    construtor.add_node("coordenar", nos.coordenar)
-    construtor.add_node("validar_resposta", nos.validar_resposta)
-    construtor.add_node("encerrar", nos.encerrar)
-    construtor.add_node("resposta_fixa", nos.resposta_fixa)
-    construtor.add_node("falha_extracao", nos.falha_extracao)
-    construtor.add_node("falha_coordenacao", nos.falha_coordenacao)
-    construtor.add_node("limpar", nos.limpar)
-    construtor.add_node("responder_compromisso", nos.responder_compromisso)
-    construtor.add_node("responder_andamento", nos.responder_andamento)
-    construtor.add_node("validar_andamento", nos.validar_andamento)
-    construtor.add_node("falha_andamento", nos.falha_andamento)
-    construtor.add_node("responder_duvida", nos.responder_duvida)
-    construtor.add_node("validar_duvida", nos.validar_duvida)
-    construtor.add_node("falha_duvida", nos.falha_duvida)
+    construtor.add_node("roteador", no_roteador)
+    construtor.add_node("secretario", no_secretario)
+    construtor.add_node("preparos", no_preparos)
+    construtor.add_node("especialista", no_especialista)
+    construtor.add_node("esclarecer", esclarecer)
+    construtor.add_node("limpar", limpar)
 
-    # O Roteador: o comando decide por onde a mensagem entra. Sem LLM -
-    # a pessoa ja disse a intencao ao escolher o comando.
+    construtor.add_edge(START, "roteador")
     construtor.add_conditional_edges(
-        START,
-        nos.rumo_inicial,
+        "roteador",
+        rumo_apos_roteador,
         {
-            "interpretar": "interpretar",
-            "responder_compromisso": "responder_compromisso",
-            "responder_andamento": "responder_andamento",
-            "responder_duvida": "responder_duvida",
-        },
-    )
-
-    construtor.add_edge("responder_compromisso", "limpar")
-    construtor.add_edge("responder_andamento", "validar_andamento")
-    construtor.add_edge("falha_andamento", "limpar")
-
-    construtor.add_conditional_edges(
-        "validar_andamento",
-        nos.rumo_apos_andamento,
-        {
-            "responder_andamento": "responder_andamento",
-            "falha_andamento": "falha_andamento",
-            "limpar": "limpar",
-        },
-    )
-
-    # Mesmo desenho dos outros: agente, guardrail, e uma volta quando o
-    # guardrail reprova. A ferramenta fica dentro do no.
-    construtor.add_edge("responder_duvida", "validar_duvida")
-    construtor.add_edge("falha_duvida", "limpar")
-
-    construtor.add_conditional_edges(
-        "validar_duvida",
-        nos.rumo_apos_duvida,
-        {
-            "responder_duvida": "responder_duvida",
-            "falha_duvida": "falha_duvida",
-            "limpar": "limpar",
-        },
-    )
-
-    construtor.add_edge("interpretar", "validar_extracao")
-    construtor.add_edge("coordenar", "validar_resposta")
-
-    construtor.add_conditional_edges(
-        "validar_extracao",
-        nos.rumo_apos_extracao,
-        {
-            # Guardrail reprovou e ainda ha tentativa: o agente 1 roda de
-            # novo, agora com o erro na conversa.
-            "interpretar": "interpretar",
-            "falha_extracao": "falha_extracao",
-            # Passou: o caminho depende da classificacao.
-            "fundir": "fundir",
-            "resposta_fixa": "resposta_fixa",
+            "secretario": "secretario",
+            "especialista": "especialista",
+            "esclarecer": "esclarecer",
         },
     )
 
     construtor.add_conditional_edges(
-        "fundir",
-        nos.rumo_apos_fusao,
-        {
-            "perguntar_conflito": "perguntar_conflito",
-            "coordenar": "coordenar",
-        },
+        "secretario",
+        rumo_apos_secretario,
+        {"preparos": "preparos", "limpar": "limpar"},
     )
-
-    construtor.add_conditional_edges(
-        "validar_resposta",
-        nos.rumo_apos_resposta,
-        {
-            "coordenar": "coordenar",
-            "falha_coordenacao": "falha_coordenacao",
-            "encerrar": "encerrar",
-        },
-    )
-
-    # Todo caminho passa por `limpar` antes do fim: e ele que impede o
-    # texto cru da conversa de ficar gravado no checkpoint.
-    construtor.add_edge("encerrar", "limpar")
-    construtor.add_edge("perguntar_conflito", "limpar")
-    construtor.add_edge("resposta_fixa", "limpar")
-    construtor.add_edge("falha_extracao", "limpar")
-    construtor.add_edge("falha_coordenacao", "limpar")
+    construtor.add_edge("preparos", "limpar")
+    construtor.add_edge("especialista", "limpar")
+    construtor.add_edge("esclarecer", "limpar")
     construtor.add_edge("limpar", END)
 
     return construtor
 
 
-# Onde fica o estado das conversas. Contem dado de saude: o arquivo nao vai
-# para o repositorio e o diretorio esta no .gitignore (CLAUDE.md, secao 8).
-BANCO = Path(
-    os.environ.get("CHECKPOINT_DB", Path(__file__).resolve().parents[2] / "dados" / "conversas.sqlite")
-)
-BANCO.parent.mkdir(parents=True, exist_ok=True)
-
-# check_same_thread=False porque o uvicorn atende pedidos em threads
-# diferentes e a conexao e unica, viva enquanto o processo roda.
-_conexao = sqlite3.connect(str(BANCO), check_same_thread=False)
-
-# O checkpointer e o que da memoria ao grafo: ele grava o estado ao fim de
-# cada execucao e devolve esse estado na proxima chamada do mesmo thread.
-# Sem ele, cada mensagem comecaria do zero.
-memoria = SqliteSaver(_conexao)
-
-# O grafo e montado uma vez e reaproveitado entre pedidos. O estado nao
-# mora nele: mora no checkpointer, separado por thread.
-grafo = montar_grafo().compile(checkpointer=memoria)
+@lru_cache(maxsize=1)
+def obter_grafo():
+    """Compilado na primeira mensagem e reaproveitado. O estado mora no checkpointer."""
+    return montar_grafo().compile(checkpointer=obter_memoria())
 
 
-def processar(mensagem, data_mensagem=None, grupo=None, autor=None, comando="agenda"):
+def processar(mensagem, data_mensagem=None, grupo=None, autor=None, autor_id=None):
     """Executa o grafo sobre uma mensagem do grupo.
 
-    `grupo` e o identificador da conversa - no WhatsApp, o JID do grupo.
-    Ele vira o `thread_id` do checkpointer: e o que faz "eu levo ela" cair
-    no mesmo compromisso da consulta combinada mensagens antes. Sem ele,
-    todos os grupos dividiriam um thread so, o que misturaria conversas de
-    familias diferentes.
+    `grupo` (o JID do WhatsApp) vira o `thread_id` e o registro em `grupos`:
+    separa a conversa e a agenda de cada familia. `autor_id` e o id do
+    WhatsApp de quem escreveu: identifica o cuidador.
     """
     thread = grupo or "sem-grupo"
 
-    estado = grafo.invoke(
+    estado = obter_grafo().invoke(
         {
             "mensagem": mensagem,
             "data_mensagem": str(data_mensagem or hoje()),
             "autor": autor,
-            "comando": comando or "agenda",
-            # Campos de trabalho zerados a cada mensagem. Sem isto, o erro
-            # e o contador da mensagem anterior voltariam do checkpointer e
-            # o agente comecaria ja "devendo" uma correcao.
-            "extracao": None,
-            "extracao_bruta": None,
-            "erro_extracao": None,
-            "tentativas_extracao": 0,
+            "autor_id": autor_id,
+            "grupo_id": grupos.obter_ou_criar(thread),
+            # Zerados a cada mensagem: nao podem vir da mensagem anterior
+            "rota": None,
             "resposta": None,
-            "resposta_bruta": None,
-            "erro_resposta": None,
-            "tentativas_resposta": 0,
             "gravacao": None,
-            "conflitos": [],
+            "recem_gravado": None,
+            "compromisso": None,
+            "pendente": None,
+            "encerrado": False,
         },
         config={"configurable": {"thread_id": thread}},
     )
@@ -202,23 +204,19 @@ def processar(mensagem, data_mensagem=None, grupo=None, autor=None, comando="age
     resultado = {
         "resposta": estado.get("resposta"),
         "compromisso": estado.get("compromisso"),
-        # O que a tool de agenda devolveu, para o log da rota
+        "rota": estado.get("rota"),
+        # O que a tool de agenda devolveu, para o log
         "gravacao": estado.get("gravacao"),
-        # O que ESTA mensagem foi, para o log da rota. O compromisso
-        # acumulado e sempre 'cuidado' e nao serviria para isso.
-        "classificacao": (estado.get("extracao") or {}).get("classificacao"),
         "encerrado": bool(estado.get("encerrado")),
     }
 
-    # Compromisso encerrado: o thread nao volta a ser lido - a proxima
-    # mensagem do grupo comeca um compromisso novo. Apagar nao muda o
-    # comportamento e tira do disco o conteudo daquela conversa.
-    if resultado["encerrado"] and not RETER_HISTORICO:
+    # Gravou e nao sobrou compromisso em aberto: o thread nao volta a ser
+    # lido. Apagar tira do disco o conteudo daquela conversa.
+    if resultado["encerrado"] and not estado.get("abertos") and not RETER_HISTORICO:
         try:
-            memoria.delete_thread(thread)
+            apagar_thread(thread)
         except Exception as erro:
-            # Falha de limpeza nao pode derrubar uma resposta ja pronta.
-            # Loga o tipo do erro, nunca o conteudo da conversa.
+            # Falha de limpeza nao derruba uma resposta pronta. So o tipo.
             print("falha ao limpar o thread:", type(erro).__name__, flush=True)
 
     return resultado
