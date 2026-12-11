@@ -34,3 +34,12 @@ def salvar(cuidador_id, creds: Credentials) -> None:
             ),
             (cuidador_id, creds.to_json()),
         )
+
+
+def apagar(cuidador_id) -> None:
+    """Remove o token do cuidador; ele volta a receber o link de autorizacao."""
+    with conectar() as conexao:
+        conexao.execute(
+            ajustar("DELETE FROM tokens_calendar WHERE cuidador_id = ?"),
+            (cuidador_id,),
+        )

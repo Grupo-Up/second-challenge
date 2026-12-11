@@ -6,8 +6,21 @@ import makeWASocket, {
 
 import qrcode from 'qrcode-terminal';
 
+// Le o .env da raiz do projeto, o mesmo da API. Sem o arquivo, segue com
+// as variaveis do ambiente.
+try {
+  process.loadEnvFile(new URL('../.env', import.meta.url));
+} catch {}
+
 // Endereco da API que executa os agentes de IA
 const API_AGENTE = process.env.API_AGENTE ?? 'http://localhost:8000/agente';
+
+// Chave que a API exige no /agente
+const API_KEY = (process.env.API_KEY ?? '').trim();
+
+if (!API_KEY) {
+  console.warn('API_KEY nao definida no .env: a API vai recusar os pedidos.');
+}
 
 // Quanto esperar pela API antes de desistir. Sem isso o bot espera para
 // sempre, e o grupo fica preso no "ainda estou analisando".
@@ -99,7 +112,10 @@ function extrairTexto(message) {
 async function consultarAgente(mensagem, dataMensagem, grupo, autor, autorId) {
   const resposta = await fetch(API_AGENTE, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${API_KEY}`,
+    },
     body: JSON.stringify({
       mensagem,
       data_mensagem: dataMensagem,
