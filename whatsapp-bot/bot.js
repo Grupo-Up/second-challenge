@@ -1,10 +1,52 @@
 import makeWASocket, {
   DisconnectReason,
-  fetchLatestWaWebVersion,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 
+import { fileURLToPath } from 'node:url';
+
 import qrcode from 'qrcode-terminal';
+
+// Pasta da sessao, ao lado deste arquivo: nao depende de onde o node foi
+// chamado. Outra pasta seria outra sessao, com QR novo.
+const PASTA_AUTH = fileURLToPath(new URL('./auth', import.meta.url));
+
+// Codigos em que reconectar nao resolve
+const SEM_RECONEXAO = {
+  [DisconnectReason.loggedOut]:
+    'O WhatsApp removeu este aparelho. Apague a pasta whatsapp-bot/auth e leia o QR de novo.',
+  [DisconnectReason.connectionReplaced]:
+    'Outra instancia do bot assumiu esta sessao. Mantenha so uma ligada.',
+  [DisconnectReason.forbidden]: 'O WhatsApp recusou a conexao desta conta.',
+  [DisconnectReason.multideviceMismatch]:
+    'A conta nao aceita aparelhos conectados.',
+};
+
+// Espera antes de reconectar: dobra a cada queda seguida, ate o teto
+const ESPERA_INICIAL = 3_000;
+const ESPERA_MAXIMA = 60_000;
+let espera = ESPERA_INICIAL;
+
+// Reconexao ja agendada: duas abririam dois sockets na mesma sessao
+let reconexao = null;
+
+function reconectar(atraso) {
+  if (reconexao) return;
+
+  reconexao = setTimeout(() => {
+    reconexao = null;
+    iniciarBot().catch((erro) => {
+      console.error('Erro ao reconectar:', erro);
+      reconectar(proximaEspera());
+    });
+  }, atraso);
+}
+
+function proximaEspera() {
+  const atual = espera;
+  espera = Math.min(espera * 2, ESPERA_MAXIMA);
+  return atual;
+}
 
 // Le o .env da raiz do projeto, o mesmo da API. Sem o arquivo, segue com
 // as variaveis do ambiente.
@@ -136,16 +178,12 @@ async function consultarAgente(mensagem, dataMensagem, grupo, autor, autorId) {
 
 async function iniciarBot() {
   // Salva a autenticação do WhatsApp
-  const { state, saveCreds } = await useMultiFileAuthState('./auth');
+  const { state, saveCreds } = await useMultiFileAuthState(PASTA_AUTH);
 
-  // Versao atual do WhatsApp Web: a fixa do Baileys fica velha e o servidor
-  // recusa a conexao (405). Se a busca falhar, volta a versao padrao.
-  const { version } = await fetchLatestWaWebVersion();
-
-  // Cria a conexão com o WhatsApp
+  // Cria a conexão com o WhatsApp. A versao do WhatsApp Web e a que vem com
+  // o Baileys: uma mais nova que a lib derruba a sessao.
   const bot = makeWASocket({
     auth: state,
-    version,
   });
 
   // Atualiza as credenciais
@@ -172,19 +210,27 @@ async function iniciarBot() {
 
     if (connection === 'open') {
       console.log('Bot conectado ao WhatsApp!');
+      espera = ESPERA_INICIAL;
     }
 
     if (connection === 'close') {
       const status = lastDisconnect?.error?.output?.statusCode;
 
-      if (status !== DisconnectReason.loggedOut) {
-        console.log('Reconectando...');
-        setTimeout(() => {
-          iniciarBot().catch(console.error);
-        }, 3000);
-      } else {
-        console.log('Sessão desconectada.');
+      // So o codigo: e ele que diz por que a conexao caiu
+      console.log('Conexao fechada. Codigo:', status ?? 'desconhecido');
+
+      if (SEM_RECONEXAO[status]) {
+        console.error(SEM_RECONEXAO[status]);
+        process.exitCode = 1;
+        return;
       }
+
+      // Logo depois de ler o QR o WhatsApp pede reinicio: reconecta na hora
+      const atraso =
+        status === DisconnectReason.restartRequired ? 0 : proximaEspera();
+
+      console.log(`Reconectando em ${atraso / 1000}s...`);
+      reconectar(atraso);
     }
   });
 
