@@ -188,7 +188,7 @@ Descrição de cada módulo em [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md) §8.
 | Base de conhecimento | `multilingual-e5-base` + `sentence-transformers`, local |
 | Agenda | SQLite (padrão) ou PostgreSQL 16; Google Calendar por responsável |
 | API | FastAPI + uvicorn |
-| WhatsApp | Baileys 7.0.0-rc14 (Node) |
+| WhatsApp | Baileys 7.2.1 (Node) |
 | Validação | Pydantic + regex |
 | Testes | pytest |
 

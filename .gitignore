@@ -4,6 +4,7 @@ __pycache__/
 /dados
 .venv
 /whatsapp-bot/auth
+/whatsapp-bot/auth.bak
 /whatsapp-bot/node_modules
 # Credenciais do OAuth client Web do Google
 credentials_web.json

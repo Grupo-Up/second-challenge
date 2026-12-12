@@ -220,7 +220,7 @@ Guia do Cuidador (PDF, 250 páginas, em `arquivos/`) → trechos de 1000 caracte
 
 ### 6.4 WhatsApp — `whatsapp-bot/bot.js`
 
-Bot em Node com Baileys. Comando único `!cuidador`. Ao conectar, busca a versão atual do WhatsApp Web (`fetchLatestWaWebVersion`): a versão fixa do Baileys fica velha e o servidor recusa a conexão (405). Lê o `.env` da raiz (o mesmo da API) para pegar a `API_KEY` que envia ao `/agente`.
+Bot em Node com Baileys. Comando único `!cuidador`. Usa a versão do WhatsApp Web que vem com o Baileys: anunciar uma mais nova que a lib derruba a sessão, então o que se atualiza é a lib. A sessão fica em `whatsapp-bot/auth`, independente da pasta de onde o `node` é chamado. Ao cair, registra o código e reconecta com espera crescente (3 s até 60 s); em 401, 403, 411 e 440 não reconecta. Lê o `.env` da raiz (o mesmo da API) para pegar a `API_KEY` que envia ao `/agente`.
 
 ### 6.5 Acesso às rotas — `app/routes/`
 
@@ -351,7 +351,9 @@ Rode com `DEBUG_BOT=1 node bot.js`: o terminal mostra cada evento recebido (só 
 
 | Sintoma | Causa | O que fazer |
 | --- | --- | --- |
-| `Reconectando...` em loop, `statusCode: 405` | versão do WhatsApp Web recusada | o bot já busca a versão atual; se voltar, verificar se a busca falhou |
+| `Reconectando...` em loop, `Codigo: 405` | versão do WhatsApp Web recusada: Baileys desatualizado | atualizar o `@whiskeysockets/baileys` |
+| `Codigo: 440` e o bot encerra | outra instância do bot na mesma sessão | manter só uma ligada |
+| `Codigo: 401` e o bot encerra | o WhatsApp removeu o aparelho | apagar `whatsapp-bot/auth` e ler o QR de novo |
 | Nenhum `[debug] upsert` ao mandar mensagem | o WhatsApp não entrega ao aparelho do bot | parear de novo: desconectar o aparelho no celular, apagar `whatsapp-bot/auth/`, ler o QR |
 | `upsert` com `tem texto: false` | mensagem não descriptografada | parear de novo (mesmo passo acima) |
 | Sua própria mensagem chega como `type: append` | nesta versão do WhatsApp, o que o seu número envia pelo celular não chega como `notify` | testar com **outra pessoa** do grupo; o modo `RESPONDER_PROPRIAS=1` não cobre esse caso |
@@ -388,7 +390,7 @@ Decisões pendentes estão em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md) §1
 - **Embeddings:** `intfloat/multilingual-e5-base`, via `sentence-transformers`, local. ~1 GB entre modelo e `torch`.
 - **Banco:** SQLite (padrão) ou PostgreSQL 16 (`compose.yml` + `psycopg[binary]`).
 - **Google:** `google-auth`, `google-auth-oauthlib`, `google-api-python-client`.
-- **LangGraph 1.2.20**, **FastAPI/uvicorn**, **Baileys 7.0.0-rc14**, **pytest**.
+- **LangGraph 1.2.20**, **FastAPI/uvicorn**, **Baileys 7.2.1**, **pytest**.
 
 ---
 
