@@ -74,6 +74,51 @@ API_KEY=outra_chave_aleatoria
 
 **Google Calendar:** precisa do `credentials_web.json` (OAuth client "Web application" do Google Cloud) na raiz. Passo a passo em [`docs/GOOGLE-CALENDAR.md`](docs/GOOGLE-CALENDAR.md).
 
+### O link de autorização da agenda
+
+Cada cuidador conecta a própria agenda do Google. O link chega pelo grupo na primeira vez que um compromisso dele é gravado:
+
+1. O Secretário grava um compromisso. Se o responsável ainda não tem token, a tool grava só no banco e devolve `AVISO: Google Calendar NAO foi atualizado` com o link `/autorizar?convite=...`.
+2. O bot repassa o aviso e o link ao grupo.
+3. O cuidador abre o link. `/autorizar` confere o convite (assinado com `OAUTH_SEGREDO`, vale 7 dias, uso único) e redireciona (302) para a tela de consentimento do Google.
+4. Depois que ele aceita, o Google chama `/oauth2callback`, que confere o convite de novo, troca o `code` pelo token e grava em `tokens_calendar`, usando o `cuidador_id` como chave.
+5. No mesmo callback, `sincronizar_pendentes` cria no Calendar os compromissos que estavam só no banco. Os que conflitam com a agenda são cancelados. A página "agenda conectada" mostra os totais.
+
+Convite alterado, vencido ou de agenda já conectada volta **400**. Se a pessoa revogar o acesso no Google, o token é apagado e o próximo compromisso manda um link novo.
+
+```mermaid
+sequenceDiagram
+    actor G as Grupo
+    participant B as Bot WhatsApp
+    participant A as API (Secretário)
+    participant DB as Banco
+    actor C as Cuidador
+    participant GO as Google
+
+    G->>B: !cuidador mensagem com o compromisso
+    B->>A: POST /agente
+    A->>DB: busca token do cuidador (checagem de conflito)
+    DB-->>A: sem token
+    A->>DB: grava compromisso só no banco
+    A-->>B: AVISO Calendar nao atualizado + link /autorizar?convite=...
+    B-->>G: aviso e link
+
+    C->>A: GET /autorizar?convite=...
+    A->>A: confere assinatura, validade e uso único
+    A-->>C: 302 para o consentimento
+    C->>GO: autoriza o acesso à agenda
+    GO-->>C: redirect com code e state
+    C->>A: GET /oauth2callback?code=...&state=convite
+    A->>A: confere o convite de novo
+    A->>GO: troca code por token
+    GO-->>A: access_token e refresh_token
+    A->>DB: salva token (cuidador_id)
+    A->>DB: busca pendentes sem evento_calendar
+    A->>GO: cria eventos sem conflito
+    A->>DB: grava evento_calendar e cancela os com conflito
+    A-->>C: página "agenda conectada" com os totais
+```
+
 ### O banco da agenda
 
 Por padrão **não precisa instalar nada**: os compromissos vão para `dados/agenda.sqlite`, criado na primeira gravação. Para usar PostgreSQL:
