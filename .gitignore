@@ -14,5 +14,5 @@ token.json
 /tests
 /scripts
 pytest.ini
-CONTEXT.md
 PLANO-REFATORACAO.md
+docs/LATENCIA.md

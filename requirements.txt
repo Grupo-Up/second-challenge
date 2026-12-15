@@ -16,6 +16,7 @@ python-dotenv>=1.2.4
 # --- agentes e grafo ---
 langgraph>=1.2.20
 langgraph-checkpoint-sqlite>=3.1.3
+langgraph-checkpoint-postgres>=3.3.0
 langchain>=1.4.9
 langchain-core>=1.7.6
 langchain-groq>=1.1.3
@@ -41,10 +42,9 @@ google-auth>=2.62.2
 google-auth-oauthlib>=1.5.0
 google-api-python-client>=2.202.0
 
-# Opcional. Sem DATABASE_URL a agenda usa SQLite, que ja vem no Python.
-# Instale so para usar o Postgres do compose.yml:
-#     pip install "psycopg[binary]"
-# psycopg[binary]>=3.2
+# Postgres (Neon ou compose.yml), usado so com DATABASE_URL: agenda, Guia e
+# memoria da conversa. Sem ela tudo fica em SQLite, que ja vem no Python.
+psycopg[binary,pool]>=3.3
 
 # --- testes ---
 pytest>=9.2.0

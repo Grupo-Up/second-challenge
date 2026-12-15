@@ -35,7 +35,7 @@ bot.js ──► API ──► Roteador ──┬──► Secretário ──►
 
 **Preparos.** Quando um compromisso novo é gravado, o Especialista procura no Guia algum preparo para aquele tipo de compromisso e, se achar, acrescenta à confirmação.
 
-**Guardrails.** Código Python determinístico, não IA, verifica cada passo: dado obrigatório presente, data válida e futura, responsável confirmado, duplicata, conflito de horário no Google Calendar; e reprova resposta que afirme ter gravado sem a ferramenta confirmar, que invente data ou horário, ou que oriente medicação.
+**Guardrails.** Código Python determinístico, não IA, verifica cada passo: dado obrigatório presente, data válida e futura, data que cai no dia da semana citado na mensagem, responsável confirmado, duplicata, conflito de horário no Google Calendar; e reprova resposta que afirme ter gravado, alterado ou cancelado sem a ferramenta confirmar, que invente data ou horário, ou que oriente medicação.
 
 ---
 
@@ -76,11 +76,10 @@ API_KEY=outra_chave_aleatoria
 
 ### O banco da agenda
 
-Por padrão **não precisa instalar nada**: os compromissos vão para `dados/agenda.sqlite`, criado na primeira gravação. Para usar PostgreSQL:
+Por padrão **não precisa instalar nada**: os compromissos vão para `dados/agenda.sqlite` e a memória da conversa para `dados/conversas.sqlite`, criados na primeira mensagem. Com `DATABASE_URL` de PostgreSQL (Neon ou o `compose.yml`), agenda, Guia e memória da conversa vão todos para o banco. O `psycopg[binary,pool]` já vem no `requirements.txt`. Para o Postgres local:
 
 ```bash
 docker compose up -d
-./.venv/Scripts/python.exe -m pip install "psycopg[binary]"
 ```
 
 e no `.env`: `DATABASE_URL=postgresql://agenda_app:agenda_dev_password@localhost:5432/agenda`.

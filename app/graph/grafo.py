@@ -5,6 +5,7 @@
              -> esclarecer   -> limpar
 """
 
+import time
 from functools import lru_cache
 
 from langgraph.graph import END, START, StateGraph
@@ -22,12 +23,13 @@ from app.tools.agenda import chave_do_autor, vaga_pendente, vigentes, visiveis
 
 # Mensagem que nenhum agente atende: diz o que o assistente faz, sem LLM
 RESPOSTA_ESCLARECER = (
-    "Este assistente organiza os compromissos de cuidado da pessoa idosa e "
-    "responde duvidas sobre o cuidado e a agenda dela. Exemplos:\n"
-    "!cuidador a vo tem consulta no cardiologista quinta as 15h\n"
-    "!cuidador eu levo ela\n"
-    "!cuidador quando e a consulta?\n"
-    "!cuidador como prevenir quedas em casa?"
+    "Oi! Eu ajudo a organizar os compromissos de cuidado da pessoa idosa e "
+    "respondo dúvidas sobre o cuidado e a agenda dela.\n\n"
+    "Comece a mensagem com *!cuidador*. Por exemplo:\n"
+    "• !cuidador a vó tem consulta no cardiologista quinta às 15h\n"
+    "• !cuidador eu levo ela\n"
+    "• !cuidador quando é a consulta?\n"
+    "• !cuidador como prevenir quedas em casa?"
 )
 
 
@@ -132,16 +134,32 @@ def rumo_apos_secretario(estado: EstadoGrupo) -> str:
     return "preparos" if estado.get("recem_gravado") else "limpar"
 
 
+def cronometrar(nome, no):
+    """Loga quanto tempo o no levou. So o nome e os segundos."""
+
+    def cronometrado(estado: EstadoGrupo) -> dict:
+        inicio = time.perf_counter()
+        try:
+            return no(estado)
+        finally:
+            print(f"latencia: {nome} {time.perf_counter() - inicio:.2f} s", flush=True)
+
+    return cronometrado
+
+
 def montar_grafo():
     """Monta o construtor do grafo, ainda sem compilar."""
     construtor = StateGraph(EstadoGrupo)
 
-    construtor.add_node("roteador", no_roteador)
-    construtor.add_node("secretario", no_secretario)
-    construtor.add_node("preparos", no_preparos)
-    construtor.add_node("especialista", no_especialista)
-    construtor.add_node("esclarecer", esclarecer)
-    construtor.add_node("limpar", limpar)
+    for nome, no in (
+        ("roteador", no_roteador),
+        ("secretario", no_secretario),
+        ("preparos", no_preparos),
+        ("especialista", no_especialista),
+        ("esclarecer", esclarecer),
+        ("limpar", limpar),
+    ):
+        construtor.add_node(nome, cronometrar(nome, no))
 
     construtor.add_edge(START, "roteador")
     construtor.add_conditional_edges(
@@ -181,6 +199,7 @@ def processar(mensagem, data_mensagem=None, grupo=None, autor=None, autor_id=Non
     WhatsApp de quem escreveu: identifica o cuidador.
     """
     thread = grupo or "sem-grupo"
+    inicio = time.perf_counter()
 
     estado = obter_grafo().invoke(
         {
@@ -200,6 +219,8 @@ def processar(mensagem, data_mensagem=None, grupo=None, autor=None, autor_id=Non
         },
         config={"configurable": {"thread_id": thread}},
     )
+
+    print(f"latencia: total {time.perf_counter() - inicio:.2f} s", flush=True)
 
     resultado = {
         "resposta": estado.get("resposta"),

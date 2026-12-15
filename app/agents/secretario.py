@@ -8,7 +8,7 @@ from langchain_core.messages import ToolMessage
 from app.config.configuracoes import MAX_CHAMADAS, MAX_TENTATIVAS
 from app.config.modelo_llm import obter_llm
 from app.memory.historico import formatar
-from app.schemas.compromisso import data_com_dia, data_por_extenso, faltantes, hoje
+from app.schemas.compromisso import data_com_dia, data_por_extenso, dia_da_semana, faltantes, hoje
 from app.tools.agenda import (
     ARGUMENTO_INVALIDO,
     chave_do_autor,
@@ -20,7 +20,7 @@ from app.tools.agenda import (
     vaga_pendente,
     visiveis,
 )
-from app.database import idosos
+from app.database import compromissos, idosos
 from app.tools.consultar_agenda import criar_consulta
 
 # ---------------------------------------------------------------------------
@@ -87,7 +87,8 @@ PERSONA = (
     "pergunte quem pode acompanhar; nunca atribua a tarefa.\n"
     "(15) So use agendado, marcado, registrado, criado, cadastrado ou salvo "
     "se a ferramenta confirmar a gravacao. Sem confirmacao: 'a consulta e "
-    "no dia X as Y'.\n"
+    "no dia X as Y'. Cancelado, desmarcado ou alterado: so se a ferramenta "
+    "confirmar o cancelamento ou a alteracao.\n"
     "(16) 'AVISO: Google Calendar NAO foi atualizado': diga que o sistema "
     "registrou, mas o Google Calendar nao foi atualizado. Nao escreva o "
     "link nem copie o AVISO: o sistema acrescenta o link no fim.\n"
@@ -133,6 +134,14 @@ IDOSOS_DO_GRUPO = (
     "Se a mensagem disser 'a vo', 'ela' ou similar e houver uma so, e ela: "
     "use esse nome em pessoa_idosa. Se houver mais de uma e a mensagem nao "
     "deixar claro, pergunte de qual pessoa se trata."
+)
+
+# So em pedido de mudanca sem compromisso em aberto: poupa a ida ao consultar_agenda
+PROXIMOS_DO_GRUPO = (
+    "\n\nPROXIMOS COMPROMISSOS JA GRAVADOS NESTE GRUPO (id: dados):\n{lista}\n"
+    "Se a mensagem fala de um deles, use esse id direto na ferramenta "
+    "'agenda' com acao='alterar' ou acao='cancelar', sem consultar de novo. "
+    "Se mais de um servir, pergunte qual. Nunca mostre o id ao grupo."
 )
 
 CONFIRMACAO_PENDENTE = (
@@ -202,6 +211,29 @@ AFIRMA_AGENDAMENTO = re.compile(
     re.IGNORECASE,
 )
 
+# Cancelar e alterar tambem so valem quando a tool confirmou essa operacao
+AFIRMA_CANCELAMENTO = re.compile(
+    r"\b(cancelei|cancelado|cancelada|desmarquei|desmarcado|desmarcada)\b",
+    re.IGNORECASE,
+)
+AFIRMA_ALTERACAO = re.compile(
+    r"\b(alterei|alterado|alterada|remarquei|atualizei)\b",
+    re.IGNORECASE,
+)
+
+# "nao foi cancelada", "nada foi alterado": negar nao e afirmar
+NEGA_ANTES = re.compile(r"\b(n[aã]o|nada)\s+(foi\s+|ser[aá]\s+|esta\s+|está\s+)?$", re.IGNORECASE)
+
+# Pedido de mudanca num compromisso ja gravado
+PEDE_MUDANCA = re.compile(
+    r"\b(mud(?:ou|aram|ar|a)|remarc\w*|cancel\w*|desmarc\w*|adi(?:ou|aram|ar|a)|"
+    r"antecip\w*|troc(?:ou|aram|ar|a)|pass(?:ou|aram) para|transfer\w*|alter\w*)\b",
+    re.IGNORECASE,
+)
+
+# Proximos compromissos que vao no prompt num pedido de mudanca
+LIMITE_PROXIMOS = 5
+
 # O id do compromisso mora no banco; a familia nao precisa ver
 EXPOE_ID_INTERNO = re.compile(
     r"\b(id\s*[:#]?\s*\d+|compromisso\s+\d+|#\d+)\b",
@@ -209,7 +241,7 @@ EXPOE_ID_INTERNO = re.compile(
 )
 
 # Trechos do retorno da tool que nao devem chegar ao grupo como vieram
-COPIA_O_SISTEMA = re.compile(r"falha na opera[cç][aã]o|AAAA-MM-DD|HH:MM", re.IGNORECASE)
+COPIA_O_SISTEMA = re.compile(r"falha na opera[cç][aã]o|AAAA-MM-DD|HH:MM|\bAVISO\s*:", re.IGNORECASE)
 
 # Resposta de fora do escopo, que nao cabe quando ha compromisso esperando dado
 FORA_DO_ESCOPO = re.compile(r"organiza apenas compromissos", re.IGNORECASE)
@@ -221,11 +253,19 @@ IGNOROU_O_ABERTO = (
 )
 
 
-def validar_resposta(saida, gravou=False):
+def _afirmados(regex, texto) -> list[str]:
+    """Palavras do regex no texto, menos as negadas logo antes."""
+    return sorted({
+        m.group(1).lower() for m in regex.finditer(texto)
+        if not NEGA_ANTES.search(texto[max(0, m.start() - 20):m.start()])
+    })
+
+
+def validar_resposta(saida, gravou=False, confirmadas=frozenset()):
     """Devolve (True, texto) ou (False, motivo).
 
-    `gravou` vem da tool, nao do que a LLM diz ter feito: sem confirmacao,
-    a resposta nao pode afirmar que gravou.
+    `gravou` e `confirmadas` vem da tool, nao do que a LLM diz ter feito: sem
+    confirmacao, a resposta nao pode afirmar que gravou, alterou ou cancelou.
     """
     texto = str(saida).strip()
 
@@ -248,6 +288,33 @@ def validar_resposta(saida, gravou=False):
                 "A tool de agenda nao confirmou nenhuma operacao nesta "
                 "mensagem. Reescreva sem dizer que o compromisso foi "
                 "gravado, e pergunte ao grupo o que ainda falta.",
+            )
+
+    if "cancelado" not in confirmadas:
+        encontrados = _afirmados(AFIRMA_CANCELAMENTO, texto)
+
+        if encontrados:
+            return (
+                False,
+                "A resposta afirma um cancelamento que nao aconteceu "
+                "(" + ", ".join(encontrados) + "). A tool de agenda nao "
+                "confirmou nenhum cancelamento nesta mensagem. Chame "
+                "'agenda' com acao='cancelar' e o id, ou reescreva sem "
+                "dizer que cancelou.",
+            )
+
+    # Registrar tambem muda o compromisso em aberto: "o horario foi alterado" vale
+    if not confirmadas & {"alterado", "registrar"}:
+        encontrados = _afirmados(AFIRMA_ALTERACAO, texto)
+
+        if encontrados:
+            return (
+                False,
+                "A resposta afirma uma alteracao que nao aconteceu "
+                "(" + ", ".join(encontrados) + "). A tool de agenda nao "
+                "confirmou nenhuma alteracao nesta mensagem. Chame "
+                "'agenda' com acao='alterar' e o id, ou reescreva sem "
+                "dizer que alterou.",
             )
 
     if COPIA_O_SISTEMA.search(texto):
@@ -292,6 +359,26 @@ def _para_o_prompt(compromisso) -> str:
     return json.dumps(dados, ensure_ascii=False, indent=2)
 
 
+def _proximos(grupo_id) -> str:
+    """Proximos compromissos gravados do grupo, um por linha, com o id."""
+    linhas = []
+
+    for linha in compromissos.consultar(grupo_id, de=str(hoje()))[:LIMITE_PROXIMOS]:
+        c = dict(zip(compromissos.CAMPOS, linha))
+        o_que = " de ".join(str(v) for v in (c["tipo"], c["especialidade"]) if v)
+        partes = (
+            o_que,
+            c["pessoa_idosa"],
+            f"{c['data']} ({dia_da_semana(c['data'])})",
+            str(c["horario"])[:5],
+            c["local"] and f"local {c['local']}",
+            c["responsavel"] and f"acompanha {c['responsavel']}",
+        )
+        linhas.append(f"id {c['id']}: " + ", ".join(str(p) for p in partes if p))
+
+    return "\n".join(linhas)
+
+
 def _montar_pedido(mensagem, autor, data_mensagem, historico, situacao) -> str:
     pedido = PROMPT_SECRETARIO.format(
         data_mensagem=data_com_dia(data_mensagem or hoje()),
@@ -315,6 +402,16 @@ def _montar_pedido(mensagem, autor, data_mensagem, historico, situacao) -> str:
         pedido += ABERTOS_NO_GRUPO.format(
             compromissos="\n".join(_para_o_prompt(c) for c in vistos)
         )
+    elif PEDE_MUDANCA.search(mensagem or ""):
+        # Sem compromisso em aberto: "a consulta mudou" fala de um ja gravado
+        try:
+            lista = _proximos(situacao["grupo_id"])
+        except Exception as erro:
+            print("secretario: proximos indisponiveis:", type(erro).__name__, flush=True)
+            lista = ""
+
+        if lista:
+            pedido += PROXIMOS_DO_GRUPO.format(lista=lista)
 
     if situacao["pendente"]:
         pedido += CONFIRMACAO_PENDENTE.format(
@@ -492,7 +589,9 @@ def secretario(
             campos = faltantes(aberto) + ([] if aberto.get("responsavel") else ["responsavel"])
             aprovado, saida = (False, IGNOROU_O_ABERTO.format(campos=", ".join(campos) or "confirmacao"))
         else:
-            aprovado, saida = validar_resposta(texto, situacao["gravou"])
+            aprovado, saida = validar_resposta(
+                texto, situacao["gravou"], situacao.get("confirmadas", set())
+            )
 
         if aprovado:
             resposta = saida

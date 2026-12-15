@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from app.database import compromissos, cuidadores, idosos
 from app.integrations import calendario
 from app.schemas.compromisso import (
+    DIAS_DA_SEMANA,
     FORMATO_DATA,
     FORMATO_HORARIO,
     Compromisso,
@@ -80,6 +81,13 @@ IDENTIFICAM = ("tipo", "especialidade")
 
 # Compromisso em aberto sem mensagem por mais tempo que isso e descartado
 HORAS_ESQUECIDO = 2
+
+# Dia da semana citado na mensagem, sem acento; "segunda consulta" e ordinal, nao dia
+DIAS_CITAVEIS = ("segunda", "terca", "quarta", "quinta", "sexta", "sabado", "domingo")
+DIA_CITADO = re.compile(
+    r"\b(" + "|".join(DIAS_CITAVEIS) + r")(?:-feira| feira)?\b"
+    r"(?!\s+(?:consulta|vez|opiniao|via|dose|sessao|etapa|parte))"
+)
 
 # Ignorados ao comparar nomes: "Dona Helena", "vo Helena" e "tia Helena" sao Helena
 TRATAMENTOS = {
@@ -151,6 +159,41 @@ def validar_data_horario(
             raise ValueError("horario deve estar no formato HH:MM")
         if not horario_existe(horario):
             raise ValueError("horario inexistente")
+
+
+def conferir_dia_da_semana(mensagem, data, base=None) -> None:
+    """A mensagem cita um dia da semana e a data cai em outro. Levanta ValueError.
+
+    A LLM converte "sexta" em data; o codigo confere. `base`: data da mensagem.
+    """
+    if not mensagem or not data:
+        return
+
+    citados = {m.group(1) for m in DIA_CITADO.finditer(_sem_acento(mensagem).lower())}
+
+    # Nenhum ou mais de um ("de quarta para sexta"): nao da para saber qual e a data
+    if len(citados) != 1:
+        return
+
+    try:
+        dia = date.fromisoformat(str(data))
+        referencia = date.fromisoformat(str(base)) if base else hoje()
+    except ValueError:
+        return
+
+    alvo = DIAS_CITAVEIS.index(citados.pop())
+
+    if dia.weekday() == alvo:
+        return
+
+    nome = DIAS_DA_SEMANA[alvo]
+    proxima = referencia + timedelta(days=(alvo - referencia.weekday()) % 7)
+    raise ValueError(
+        f"a mensagem fala em {nome}, mas {data} cai em {dia_da_semana(data)}. "
+        f"A {nome} mais proxima a partir de hoje e {proxima.isoformat()}; se a "
+        f"mensagem fala de outra semana, use a {nome} dessa semana. Se a "
+        "mensagem traz data e dia da semana que nao batem, pergunte ao grupo"
+    )
 
 
 def _faltando(**campos) -> list[str]:
@@ -511,6 +554,7 @@ def executar(
     """Altera ou cancela um compromisso gravado no grupo. Devolve o texto para o agente."""
     try:
         if acao == "alterar":
+            conferir_dia_da_semana(contexto.get("mensagem"), data, contexto.get("data_mensagem"))
             return _alterar(
                 contexto, compromisso_id, tipo, pessoa_idosa, especialidade,
                 data, horario, local, autor_acompanha,
@@ -768,6 +812,11 @@ def registrar(situacao: dict, autor_acompanha: bool = False, **campos) -> str:
             "ou deixe nulo o que a mensagem nao informa."
         )
 
+    try:
+        conferir_dia_da_semana(situacao.get("mensagem"), extracao.get("data"), situacao.get("data_mensagem"))
+    except ValueError as erro:
+        return f"{FALHA}{erro}"
+
     grupo_id = situacao["grupo_id"]
 
     # Responsavel so pode ser quem escreveu: nome e id vem do WhatsApp, nao da LLM
@@ -895,6 +944,15 @@ def criar_ferramenta(situacao: dict):
 
             if retorno.startswith(SUCESSO):
                 situacao["gravou"] = True
+
+        # O que a tool confirmou nesta mensagem: o guardrail so deixa a resposta afirmar isso
+        confirmadas = situacao.setdefault("confirmadas", set())
+        if acao == "registrar" and not retorno.startswith(FALHA):
+            confirmadas.add("registrar")
+        if retorno.startswith("Compromisso alterado"):
+            confirmadas.add("alterado")
+        if retorno.startswith("Compromisso cancelado"):
+            confirmadas.add("cancelado")
 
         situacao["gravacao"] = retorno
 
