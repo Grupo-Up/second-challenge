@@ -83,7 +83,9 @@ Uma chamada de LLM com tools. O modelo lê a mensagem e chama `agenda(acao="regi
 - **Confirmação de remarcação:** com uma pergunta pendente, "sim, foi remarcado" / "não, é outro" é decidido por regex **antes** da LLM.
 - **Alterar ou cancelar gravado:** usa `consultar_agenda` para achar o id e `agenda(acao="alterar" | "deletar")`.
 - **Fora de escopo** (conversa, compromisso que não é de cuidado): responde sem chamar tool.
-- **Guardrail `validar_resposta`:** reprova resposta vazia, afirmação de gravação (agendei, marcado, registrado...) **sem a tool ter confirmado**, e id interno exposto. O "gravou" vem da tool, não do texto da LLM.
+- **Guardrail `validar_resposta`:** reprova resposta vazia, afirmação de gravação (agendei, marcado, registrado...), de cancelamento (cancelado, desmarcado) ou de alteração (alterado, remarquei) **sem a tool ter confirmado essa operação**, "AVISO:" copiado e id interno exposto. O que foi confirmado (`gravou`, `confirmadas`) vem da tool, não do texto da LLM; "não foi cancelado" não conta como afirmação.
+- **Dia da semana:** a LLM converte "sexta" em data; `conferir_dia_da_semana` (`app/tools/agenda.py`) recusa a gravação ou alteração quando a mensagem cita um único dia da semana e a data cai em outro, e devolve a data certa mais próxima como dica.
+- **Pedido de mudança sem compromisso em aberto** ("a consulta mudou", "cancela a de sexta"): o prompt recebe os 5 próximos compromissos gravados do grupo, com id, para a LLM não depender de chamar `consultar_agenda`. Só nesse caso, decidido por regex (`PEDE_MUDANCA`).
 
 ### 3.3 Especialista — `app/agents/especialista.py`
 
@@ -239,7 +241,7 @@ A `API_KEY` é uma chave única, compartilhada entre o bot e a API. Trocar a cha
 
 ## 7. Memória
 
-- **Checkpointer:** `SqliteSaver` em `dados/conversas.sqlite` (`app/memory/conversas.py`), um thread por grupo (`thread_id` = JID).
+- **Checkpointer:** `PostgresSaver` no mesmo banco da agenda quando há `DATABASE_URL` de Postgres; sem ela, `SqliteSaver` em `dados/conversas.sqlite` (`app/memory/conversas.py`). Um thread por grupo (`thread_id` = JID). No Postgres, um pool de conexões com `prepare_threshold=0` (o pooler do Neon não aceita prepared statements) e conexão testada antes do uso (o Neon derruba conexão ociosa); as tabelas `checkpoints*` são criadas na primeira mensagem.
 - **Histórico:** últimas 12 falas, mensagens e respostas do assistente (`app/memory/historico.py`). É o que permite entender "ela", "essa consulta" e "sim, foi". O Roteador vê só as 4 últimas.
 - **Um compromisso em aberto por cuidador** (`abertos`). O esquecido sai sozinho em `limpar` (`vigentes`): data que já passou ou 2 horas sem mensagem. Na pergunta de remarcação, "sim" aplica o dado novo ao compromisso; "não, é outro" troca o compromisso em aberto pelo novo, e nessa rodada a LLM só redige a resposta, sem a tool de gravar.
 - **Gravou e não sobrou nenhum em aberto** → o thread inteiro é apagado: a conversa some, o compromisso fica no banco.
@@ -367,14 +369,14 @@ O bot só processa mensagens de **grupo** (`@g.us`) que comecem com `!cuidador`.
 ## 11. O que ainda não existe
 
 - **Mais de um compromisso em aberto do mesmo cuidador.** Cada cuidador tem um; se ele anuncia outro antes de gravar o primeiro, "não, é outro exame" fica com o novo e descarta o antigo, que nunca foi gravado.
-- **Expurgo do histórico abandonado.** O compromisso esquecido sai de `abertos` em 2 horas, mas o histórico de um grupo que nunca grava fica guardado; o `SqliteSaver` não lista threads por data.
+- **Expurgo do histórico abandonado.** O compromisso esquecido sai de `abertos` em 2 horas, mas o histórico de um grupo que nunca grava fica guardado; o `SqliteSaver` não lista threads por data (no Postgres daria por SQL, ainda não feito).
 - **Apagar os próprios dados pelo grupo.** Hoje só à mão, no banco.
 - **Link de autorização vai no grupo.** O convite é assinado com `OAUTH_SEGREDO` (não dá para trocar o cuidador na URL), mas é enviado no grupo: outro membro que clicar antes autoriza a própria agenda no lugar do cuidador. Enviar no privado resolve. O uso único (§6.5) só fecha o link depois que alguém conecta.
 - **Chave por usuário.** A `API_KEY` é uma só, do bot. Não há login nem permissão por pessoa na API.
 - **LID × telefone.** Se o WhatsApp mandar o mesmo participante ora por LID, ora por telefone, ele vira dois cuidadores. O bot prefere sempre o LID.
 - **Tempo de transporte** (C4: Secretário): sem API de mapas, a LLM teria que chutar.
 - **Rede neural no fluxo de mensagens.** O LSTM de detecção de queda (`app/rede-neural/`) não está ligado ao grafo nem ao diagrama C4.
-- **Contêineres e `PostgresSaver`.** O checkpointer é SQLite local mesmo com `DATABASE_URL` Postgres.
+- **Contêiner da API.** O `compose.yml` sobe só o Postgres; a API e o bot rodam fora dele.
 - **Sair da `langchain-community`.** Usada só pelo `PyPDFLoader`, e sendo descontinuada.
 
 Decisões pendentes estão em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md) §13.
@@ -388,7 +390,7 @@ Decisões pendentes estão em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md) §1
   - `reasoning_format="hidden"`: sem isso o raciocínio vaza no conteúdo;
   - `reasoning_effort="low"`: o raciocínio é a maior parte dos tokens gastos; `GROQ_REASONING_EFFORT=medium` no `.env` volta ao padrão do Groq.
 - **Embeddings:** `intfloat/multilingual-e5-base`, via `sentence-transformers`, local. ~1 GB entre modelo e `torch`.
-- **Banco:** SQLite (padrão) ou PostgreSQL 16 (`compose.yml` + `psycopg[binary]`).
+- **Banco:** SQLite (padrão) ou PostgreSQL 16 (Neon ou `compose.yml`), por `psycopg[binary,pool]`; memória da conversa por `langgraph-checkpoint-postgres`.
 - **Google:** `google-auth`, `google-auth-oauthlib`, `google-api-python-client`.
 - **LangGraph 1.2.20**, **FastAPI/uvicorn**, **Baileys 7.2.1**, **pytest**.
 
@@ -411,3 +413,4 @@ Decisões pendentes estão em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md) §1
 2. **LangGraph 1.2.20** (10/11/2026) — três agentes (Intérprete, Coordenador, Guia) escolhidos por comandos (`!agenda`, `!compromisso`, `!andamento`, `!duvida`); cada etapa de cada agente era um nó do grafo.
 3. **Refatoração para o C4** (30/11/2026) — comando único `!cuidador`, Roteador por LLM, Secretário (Intérprete + Coordenador) e Especialista (Guia + perguntas sobre a agenda); um nó por agente; pastas por responsabilidade; Google Calendar com edição e cancelamento; preparos depois de gravar. Passo a passo em [`PLANO-REFATORACAO.md`](PLANO-REFATORACAO.md).
 4. **Autenticação das rotas** (11/12/2026) — `API_KEY` por Bearer no `/agente`, documentação automática desligada, convite OAuth de uso único e token revogado tratado como ausente (§6.5).
+5. **Memória no Postgres** (14/12/2026) — com `DATABASE_URL`, o checkpointer vai para o mesmo banco da agenda (`PostgresSaver`); sem ela, segue SQLite local (§7).

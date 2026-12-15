@@ -73,13 +73,15 @@ const COMANDO = '!cuidador';
 
 // Resposta ao !cuidador sem texto, sem chamar a API
 const USO =
-  'Escreva a mensagem depois do !cuidador. Exemplos:\n\n' +
-  '!cuidador a vo tem consulta no cardiologista quinta as 15h\n' +
-  '!cuidador eu levo ela\n' +
-  '!cuidador quando e a consulta?\n' +
-  '!cuidador como prevenir quedas em casa?\n\n' +
-  'As respostas sobre cuidado vem do Guia do Cuidador e nao substituem a ' +
-  'avaliacao de um profissional de saude.';
+  'Oi! Eu ajudo a organizar os compromissos de cuidado da pessoa idosa e ' +
+  'respondo dúvidas sobre o cuidado e a agenda dela.\n\n' +
+  'Escreva a mensagem depois do *!cuidador*. Por exemplo:\n' +
+  '• !cuidador a vó tem consulta no cardiologista quinta às 15h\n' +
+  '• !cuidador eu levo ela\n' +
+  '• !cuidador quando é a consulta?\n' +
+  '• !cuidador como prevenir quedas em casa?\n\n' +
+  'As respostas sobre cuidado vêm do Guia do Cuidador e não substituem a ' +
+  'avaliação de um profissional de saúde.';
 
 // Tira acento para variantes acentuadas do comando valerem igual
 function semAcento(texto) {

@@ -7,7 +7,7 @@ Referência rápida dos agentes e das ferramentas que cada um usa. Funcionamento
 | Agente | Arquivo | O que faz | Tools | Guardrails | Escreve? |
 | --- | --- | --- | --- | --- | --- |
 | **Roteador** | `app/agents/roteador.py` | Decide quem atende a mensagem: `secretario`, `especialista` ou `esclarecer` | nenhuma | `validar_rota`: exatamente uma rota válida; senão, `esclarecer` | não |
-| **Secretário** | `app/agents/secretario.py` | Registra, completa, altera e cancela compromissos; pergunta o que falta e redige a resposta ao grupo | `agenda`, `consultar_agenda` | `validar_resposta`: não afirma gravação sem a tool confirmar, não expõe id, não responde vazio | **sim, o único** |
+| **Secretário** | `app/agents/secretario.py` | Registra, completa, altera e cancela compromissos; pergunta o que falta e redige a resposta ao grupo | `agenda`, `consultar_agenda` | `validar_resposta`: não afirma gravação, alteração ou cancelamento sem a tool confirmar, não expõe id, não responde vazio | **sim, o único** |
 | **Especialista** | `app/agents/especialista.py` | Responde dúvidas de cuidado (Guia do Cuidador) e perguntas sobre a agenda; busca preparos depois de um compromisso novo | `pega_contexto`, `consultar_agenda` | `validar_orientacao`: cita a página ou admite "não sei"; `validar_andamento`: não inventa data nem horário; `verificar_medicacao`: sem dose nem prescrição. Cada fonte usada aplica o seu; com as duas, os dois | não |
 
 Nós do grafo que não são agentes (`app/graph/grafo.py`):
