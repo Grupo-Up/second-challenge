@@ -5,27 +5,39 @@ O bot envia a mensagem do grupo e recebe de volta a resposta ao grupo e o
 compromisso estruturado.
 """
 
-import os
+import hmac
 from typing import Optional
 
-from fastapi import APIRouter
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.compromisso import faltantes
-from app.crews.crew import processar
-
-# Com DEBUG_AGENTES=1 o terminal mostra o compromisso e a resposta.
-# Desligado por padrao: sao dados de saude e dados pessoais, que nao
-# devem ficar em log (CLAUDE.md, secao 8).
-DEBUG = os.environ.get("DEBUG_AGENTES") == "1"
+from app.config.configuracoes import API_KEY, DEBUG_AGENTES
+from app.graph.grafo import processar
+from app.schemas.compromisso import faltantes
+from app.schemas.mensagem import Entrada, Saida
+from app.tools.agenda import SUCESSO
 
 router = APIRouter()
 
+bearer = HTTPBearer(auto_error=False)
 
-class Entrada(BaseModel):
-    mensagem: str
-    # Data da mensagem, base para interpretar "amanha" e "quinta-feira"
-    data_mensagem: Optional[str] = None
+
+def exigir_chave(
+    credencial: Optional[HTTPAuthorizationCredentials] = Depends(bearer),
+) -> None:
+    """Recusa o pedido sem a API_KEY no Authorization: Bearer."""
+    # Sem chave configurada a rota fica fechada, nunca aberta
+    if not API_KEY:
+        raise HTTPException(status_code=503, detail="API_KEY nao configurada")
+
+    recebida = credencial.credentials if credencial else ""
+
+    if not hmac.compare_digest(recebida.encode(), API_KEY.encode()):
+        raise HTTPException(
+            status_code=401,
+            detail="Chave de acesso ausente ou invalida",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 @router.get("/saude")
@@ -33,28 +45,53 @@ def saude():
     return {"status": "ok"}
 
 
-@router.post("/agente")
+@router.post("/agente", response_model=Saida, dependencies=[Depends(exigir_chave)])
 def rodar(entrada: Entrada):
     print("\n--- pedido recebido, executando os agentes ---", flush=True)
 
-    resultado = processar(entrada.mensagem, entrada.data_mensagem)
+    resultado = processar(
+        entrada.mensagem,
+        entrada.data_mensagem,
+        entrada.grupo,
+        entrada.autor,
+        entrada.autor_id,
+    )
 
     compromisso = resultado["compromisso"]
     pendentes = faltantes(compromisso) if compromisso else []
 
-    # Sem DEBUG, registra apenas metadados: nada do conteudo da conversa
+    # O retorno da tool traz dado de saude: sem DEBUG_AGENTES, so se houve
+    # gravacao e se deu certo
+    gravacao = resultado.get("gravacao")
+
+    if not gravacao:
+        agenda = "nao chamada"
+    elif gravacao.startswith(SUCESSO):
+        agenda = "gravada"
+    else:
+        agenda = "nada gravado"
+
+    # Sem DEBUG_AGENTES, so metadados: nada do conteudo da conversa
     print(
-        "classificacao:",
-        (compromisso or {}).get("classificacao", "desconhecida"),
+        "rota:",
+        resultado.get("rota") or "-",
         "| campos ausentes:",
         ", ".join(pendentes) if pendentes else "nenhum",
+        "| compromisso encerrado:",
+        "sim" if resultado.get("encerrado") else "nao",
+        "| agenda:",
+        agenda,
         flush=True,
     )
 
-    if DEBUG:
+    if DEBUG_AGENTES:
         print("\nCOMPROMISSO:", flush=True)
         for campo, valor in (compromisso or {}).items():
             print(f"  {campo}: {valor}", flush=True)
+
+        if gravacao:
+            print("\nRETORNO DA AGENDA:", flush=True)
+            print(" ", gravacao, flush=True)
 
         print("\nRESPOSTA AO GRUPO:", flush=True)
         print(resultado["resposta"], flush=True)
@@ -63,4 +100,5 @@ def rodar(entrada: Entrada):
         "resposta": resultado["resposta"],
         "compromisso": compromisso,
         "faltantes": pendentes,
+        "rota": resultado.get("rota"),
     }

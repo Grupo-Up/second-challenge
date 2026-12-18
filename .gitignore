@@ -1,6 +1,18 @@
 __pycache__/
 .env
+# Estado das conversas: contem dado de saude (CLAUDE.md, secao 8)
+/dados
 .venv
-.crewai
 /whatsapp-bot/auth
+/whatsapp-bot/auth.bak
 /whatsapp-bot/node_modules
+# Credenciais do OAuth client Web do Google
+credentials_web.json
+# Credenciais e token do fluxo Desktop antigo (quickstart.py)
+credentials.json
+token.json
+/tests
+/scripts
+pytest.ini
+PLANO-REFATORACAO.md
+docs/LATENCIA.md

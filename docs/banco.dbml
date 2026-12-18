@@ -1,0 +1,54 @@
+// Banco da agenda (dbdiagram.io). Schema real em app/database/banco.py.
+// SQLite por padrao (dados/agenda.sqlite); PostgreSQL via DATABASE_URL.
+
+Table grupos {
+  id integer [primary key, increment]
+  jid varchar [not null, unique, note: 'Id do grupo no WhatsApp']
+  criado_em timestamp
+}
+
+Table cuidadores {
+  id integer [primary key, increment]
+  whatsapp_id varchar [not null, unique, note: 'Id do participante (LID); nao muda com o nome']
+  nome varchar [note: 'Nome de exibicao']
+  criado_em timestamp
+}
+
+Table idosos {
+  id integer [primary key, increment]
+  grupo_id integer [not null]
+  nome varchar [not null]
+  whatsapp_id varchar [note: 'So se a pessoa idosa tambem estiver no grupo']
+  observacoes text [note: 'Dado de saude: so com consentimento']
+  criado_em timestamp
+  atualizado_em timestamp
+}
+
+Table tokens_calendar {
+  cuidador_id integer [primary key]
+  token text [not null, note: 'OAuth do Google em JSON']
+  criado_em timestamp
+  atualizado_em timestamp
+}
+
+Table compromissos {
+  id integer [primary key, increment]
+  grupo_id integer [not null, note: 'Isola a agenda de cada familia']
+  idoso_id integer [not null]
+  responsavel_id integer [note: 'Cuidador que aceitou acompanhar; obrigatorio para gravar (regra na tool)']
+  tipo varchar [not null]
+  especialidade varchar
+  data date [not null]
+  horario time [not null]
+  local varchar
+  status varchar [not null, note: 'ativo ou cancelado; cancelar nao apaga a linha']
+  evento_calendar varchar [note: 'Id do evento no Google']
+  criado_em timestamp
+  atualizado_em timestamp
+}
+
+Ref: compromissos.grupo_id > grupos.id
+Ref: compromissos.idoso_id > idosos.id
+Ref: compromissos.responsavel_id > cuidadores.id
+Ref: idosos.grupo_id > grupos.id
+Ref: tokens_calendar.cuidador_id - cuidadores.id
